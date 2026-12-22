@@ -362,6 +362,27 @@ nothing else. All nodes must have it or none, so turning it on means stopping
 the whole cluster. The node certificates are read again when they change; `ca`
 is not.
 
+### Post-quantum cryptography
+
+Someone who records encrypted traffic today may be able to read it once large
+quantum computers exist. A key exchange that includes ML-KEM guards against
+that:
+
+| Connection | Key exchange |
+| --- | --- |
+| `tls`, client supports `X25519MLKEM768` | X25519 combined with ML-KEM-768 |
+| `tls`, any other client, including all on TLS 1.2 | classical only |
+| `node_tls` | always X25519 combined with ML-KEM-768 |
+| no TLS | none: the traffic is readable now |
+
+v0.9.0 prefers the same exchange between nodes but does not insist on it.
+
+Certificates still use classical signatures such as ECDSA. Forging one takes a
+quantum computer at the time of the connection, so recorded traffic is not at
+risk from that.
+
+### Making node certificates
+
 To make a CA and a certificate for `node1`:
 
 ```bash

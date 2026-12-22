@@ -2,6 +2,7 @@ package tlsconf
 
 import (
 	"crypto/tls"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -26,7 +27,7 @@ func handshake(t *testing.T, server, client *tls.Config) (*tls.ConnectionState, 
 		}
 		defer c.Close()
 		b := make([]byte, 1)
-		if _, err := c.Read(b); err == nil {
+		if _, err := io.ReadFull(c, b); err == nil {
 			_, _ = c.Write(b)
 		}
 	}()
@@ -38,7 +39,8 @@ func handshake(t *testing.T, server, client *tls.Config) (*tls.ConnectionState, 
 	if _, err := c.Write([]byte("x")); err != nil {
 		return nil, err
 	}
-	if _, err := c.Read(make([]byte, 1)); err != nil {
+	// Read may return the byte together with the EOF that follows it.
+	if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
 		return nil, err
 	}
 	st := c.ConnectionState()
@@ -144,5 +146,71 @@ func TestLoadErrors(t *testing.T) {
 	}
 	if _, _, err := Node(cert, key, key); err == nil {
 		t.Fatal("a key is not a CA")
+	}
+}
+
+// Clients that can do a post-quantum key exchange get one, and those that
+// cannot still connect.
+func TestClientKeyExchange(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	server, err := Client(ca.Issue(t, t.TempDir(), "localhost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		client *tls.Config
+		want   tls.CurveID
+	}{
+		"default":   {&tls.Config{}, tls.X25519MLKEM768},
+		"classical": {&tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}}, tls.X25519},
+		"TLS 1.2":   {&tls.Config{MaxVersion: tls.VersionTLS12}, tls.X25519},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.client.InsecureSkipVerify = true
+			st, err := handshake(t, server, c.client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.CurveID != c.want {
+				t.Fatalf("negotiated %v, want %v", st.CurveID, c.want)
+			}
+		})
+	}
+}
+
+// Between nodes there is no falling back to a classical key exchange, from
+// either side.
+func TestNodeKeyExchange(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	cert, key := ca.Issue(t, t.TempDir(), "node1")
+	server, client, err := Node(cert, key, ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := handshake(t, server, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("negotiated %v", st.CurveID)
+	}
+
+	// v0.9.0 nodes use Go's defaults, and must still connect both ways.
+	oldServer, oldClient := server.Clone(), client.Clone()
+	oldServer.CurvePreferences, oldClient.CurvePreferences = nil, nil
+	if _, err := handshake(t, server, oldClient); err != nil {
+		t.Fatalf("v0.9.0 client: %v", err)
+	}
+	if _, err := handshake(t, oldServer, client); err != nil {
+		t.Fatalf("v0.9.0 server: %v", err)
+	}
+
+	classical := []tls.CurveID{tls.X25519, tls.CurveP256}
+	oldServer.CurvePreferences, oldClient.CurvePreferences = classical, classical
+	if _, err := handshake(t, server, oldClient); err == nil {
+		t.Fatal("the server accepted a classical key exchange")
+	}
+	if _, err := handshake(t, oldServer, client); err == nil {
+		t.Fatal("the client accepted a classical key exchange")
 	}
 }

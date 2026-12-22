@@ -13,7 +13,9 @@ import (
 	"time"
 )
 
-// Client returns the settings for the ports clients connect to.
+// Client returns the settings for the ports clients connect to. The key
+// exchange is left to Go's defaults, which prefer a post-quantum hybrid and
+// still accept clients that lack it.
 func Client(certFile, keyFile string) (*tls.Config, error) {
 	c, err := newKeyPair(certFile, keyFile)
 	if err != nil {
@@ -24,6 +26,11 @@ func Client(certFile, keyFile string) (*tls.Config, error) {
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return c.get(), nil },
 	}, nil
 }
+
+// nodeKeyExchange is the only key exchange between nodes: X25519 combined
+// with ML-KEM, so that recorded traffic stays unreadable unless both are
+// broken. Every version with node_tls supports it.
+var nodeKeyExchange = []tls.CurveID{tls.X25519MLKEM768}
 
 // Node returns the settings for a port other nodes connect to, and for
 // connecting to theirs. Both sides must present a certificate signed by the
@@ -47,13 +54,15 @@ func Node(certFile, keyFile, caFile string) (server, client *tls.Config, err err
 		return nil, nil, fmt.Errorf("no certificate found in %s", caFile)
 	}
 	server = &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return c.get(), nil },
-		ClientAuth:     tls.RequireAndVerifyClientCert,
-		ClientCAs:      pool,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: nodeKeyExchange,
+		GetCertificate:   func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return c.get(), nil },
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        pool,
 	}
 	client = &tls.Config{
 		MinVersion:           tls.VersionTLS13,
+		CurvePreferences:     nodeKeyExchange,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return c.get(), nil },
 		// Skips only the built-in check, which insists on a host name.
 		// VerifyConnection does the rest of it, on every connection.
