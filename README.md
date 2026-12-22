@@ -523,6 +523,9 @@ v0.8 do.
   example in a crash under `db.fsync: everysec`, the nodes stay different:
   stop the node that is behind, delete its `db.dir`, and start it again to
   copy the whole document.
+- Before v0.9.1, a node could also miss writes that reached it while it was
+  shutting down. Upgrading does not bring them back: compare `GET /db` across
+  the nodes, and write the keys that differ again.
 - Each write is queued under `db.dir/peers-wal` before the client gets its
   reply, and sent to every peer in the background, in order. The queue is
   fsynced as `db.fsync` says, like the local data. A peer that cannot be
