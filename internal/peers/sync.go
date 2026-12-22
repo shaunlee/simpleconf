@@ -91,24 +91,10 @@ type workerState struct {
 	synced atomic.Uint64 // highest seq known to be on disk
 
 	// Used by run alone.
-	conn      *peerConn // nil until dialled, and after an error
-	httpUntil time.Time // until then the peer is sent HTTP
+	conn *peerConn // nil until dialled, and after an error
 }
 
-// retryPeersProtocol is how long a worker sends HTTP to a peer that did not
-// answer hello, before trying the peers protocol again.
-const retryPeersProtocol = 30 * time.Second
-
 var (
-	httpClient = &http.Client{
-		Timeout: requestTimeout,
-		Transport: &http.Transport{
-			MaxIdleConns:        128,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     90 * time.Second,
-		},
-	}
-
 	workersMu sync.Mutex
 	workers   = map[string]*workerState{}
 
@@ -449,9 +435,6 @@ func (w *workerState) deliver(batch []syncOp) int {
 
 // send makes one attempt at batch and reports how many ops the peer took.
 func (w *workerState) send(batch []syncOp) (int, error) {
-	if time.Now().Before(w.httpUntil) {
-		return w.sendHTTP(batch[0])
-	}
 	ops := make([]op, 0, len(batch))
 	for _, s := range batch {
 		o, err := toOp(s)
@@ -466,11 +449,6 @@ func (w *workerState) send(batch []syncOp) (int, error) {
 	}
 	if w.conn == nil {
 		pc, err := dialPeer(w.addr)
-		if errors.Is(err, errPeerUnsupported) {
-			// Back to HTTP for a while; the peer may be upgraded later.
-			w.httpUntil = time.Now().Add(retryPeersProtocol)
-			return w.sendHTTP(batch[0])
-		}
 		if err != nil {
 			return 0, err
 		}
@@ -493,18 +471,6 @@ func (w *workerState) send(batch []syncOp) (int, error) {
 		return 0, errors.New(res.stopped)
 	}
 	return res.done, nil
-}
-
-func (w *workerState) sendHTTP(s syncOp) (int, error) {
-	_, err := doRequest(s, w.addr)
-	if err == nil {
-		return 1, nil
-	}
-	if isRejected(err) {
-		log.Printf("dropping sync op rejected by %s: %s %s: %v", w.addr, s.Method, s.Path, err)
-		return 1, nil
-	}
-	return 0, err
 }
 
 func (w *workerState) peek() (syncOp, bool) {
@@ -702,74 +668,14 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
-// fetchDocument asks a peer for its document, over HTTP if the peer
-// predates the peers protocol.
+// fetchDocument asks a peer for its document.
 func fetchDocument(addr string) (string, error) {
 	pc, err := dialPeer(addr)
-	if errors.Is(err, errPeerUnsupported) {
-		return doRequest(syncOp{Method: http.MethodGet, Path: "/db"}, addr)
-	}
 	if err != nil {
 		return "", err
 	}
 	defer pc.c.Close()
 	return pc.document()
-}
-
-func doRequest(op syncOp, addr string) (string, error) {
-	if !strings.Contains(addr, "://") {
-		addr = "http://" + addr
-	}
-	url := addr + op.Path
-
-	req, err := http.NewRequest(op.Method, url, bytes.NewReader(op.Body))
-	if err != nil {
-		return "", err
-	}
-	if len(op.ContentType) > 0 {
-		req.Header.Set("Content-Type", op.ContentType)
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, _ := readBody(resp)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return body, &statusError{code: resp.StatusCode, status: resp.Status, body: body}
-	}
-	return body, nil
-}
-
-type statusError struct {
-	code         int
-	status, body string
-}
-
-func (e *statusError) Error() string { return fmt.Sprintf("status=%s body=%s", e.status, e.body) }
-
-// isRejected reports a 4xx other than a timeout or rate limit: the peer
-// understood the op and refused it.
-func isRejected(err error) bool {
-	var se *statusError
-	if !errors.As(err, &se) {
-		return false
-	}
-	return se.code >= 400 && se.code < 500 &&
-		se.code != http.StatusRequestTimeout && se.code != http.StatusTooManyRequests
-}
-
-func readBody(resp *http.Response) (string, error) {
-	if resp.Body == nil {
-		return "", nil
-	}
-	buf := new(bytes.Buffer)
-	if _, err := buf.ReadFrom(resp.Body); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
 }
 
 func backoff(attempt int) time.Duration {

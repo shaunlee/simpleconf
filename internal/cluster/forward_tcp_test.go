@@ -1,11 +1,7 @@
 package cluster
 
 import (
-	"bufio"
-	"net"
-	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,48 +137,5 @@ func TestForwardRejectsBadRequests(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: error = %v, want %q", req, err, want)
 		}
-	}
-}
-
-// A v0.6 leader's Raft transport reads 'F' as an unknown RPC type and closes
-// the connection. The follower then uses the leader's HTTP address.
-func TestForwardFallsBackToHTTPForOldLeaders(t *testing.T) {
-	old, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Close()
-	var tries atomic.Int32
-	go func() {
-		for {
-			c, err := old.Accept()
-			if err != nil {
-				return
-			}
-			tries.Add(1)
-			_, _ = bufio.NewReader(c).ReadByte()
-			_ = c.Close()
-		}
-	}()
-	srv, got := fakeLeader(t, http.StatusAccepted, "")
-
-	m := &Manager{forward: true}
-	c := command{Op: "del", Key: "k"}
-	if err := m.forwardTo(c, []byte(`{"op":"del","key":"k"}`), old.Addr().String(), func() string { return srv.URL }); err != nil {
-		t.Fatalf("fallback: %v", err)
-	}
-	if got.method != http.MethodDelete || got.path != "/db/k" {
-		t.Fatalf("HTTP leader got %+v", *got)
-	}
-	// The next write goes straight to HTTP, without trying the Raft port.
-	if err := m.forwardTo(c, []byte(`{"op":"del","key":"k"}`), old.Addr().String(), func() string { return srv.URL }); err != nil {
-		t.Fatal(err)
-	}
-	if n := tries.Load(); n != 1 {
-		t.Fatalf("%d connections to the old leader's Raft port, want 1", n)
-	}
-	// Without an HTTP address there is nowhere to fall back to.
-	if err := m.forwardTo(c, nil, old.Addr().String(), func() string { return "" }); err != errForwardUnsupported {
-		t.Fatalf("no HTTP address: %v", err)
 	}
 }

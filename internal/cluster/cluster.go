@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -19,15 +18,6 @@ import (
 )
 
 const applyTimeout = 3 * time.Second
-
-var forwardClient = &http.Client{
-	Timeout: applyTimeout,
-	Transport: &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
 
 type Peer struct {
 	ID       string
@@ -422,31 +412,19 @@ func (m *Manager) apply(c command) error {
 		if !m.forward {
 			return &NotLeaderError{LeaderHTTPAddr: m.leaderHTTPAddr()}
 		}
-		return m.forwardToLeader(c, b)
+		return m.forwardToLeader(b)
 	}
 	f := m.raft.Apply(b, applyTimeout)
 	return f.Error()
 }
 
-// forwardToLeader passes a write to the leader over its Raft port. A leader
-// running v0.6 or earlier drops that connection, and then the write goes to
-// its HTTP address, when one is configured, as it did before.
-func (m *Manager) forwardToLeader(c command, b []byte) error {
+// forwardToLeader passes a write to the leader over its Raft port.
+func (m *Manager) forwardToLeader(b []byte) error {
 	leader, _ := m.raft.LeaderWithID()
 	if len(leader) == 0 {
 		return &NotLeaderError{}
 	}
-	return m.forwardTo(c, b, string(leader), m.leaderHTTPAddr)
-}
-
-func (m *Manager) forwardTo(c command, b []byte, raftAddr string, httpAddr func() string) error {
-	err := m.forwardTCP(raftAddr, b)
-	if errors.Is(err, errForwardUnsupported) {
-		if h := httpAddr(); len(h) > 0 {
-			return m.forwardHTTP(c, h)
-		}
-	}
-	return err
+	return m.forwardTCP(string(leader), b)
 }
 
 func (m *Manager) leaderHTTPAddr() string {
@@ -467,66 +445,6 @@ func (m *Manager) leaderHTTPAddr() string {
 		return h
 	}
 	return m.raftToHTTP[string(addr)]
-}
-
-// forwardHTTP passes a write to the leader's HTTP API, for leaders that
-// predate forwarding over the Raft port.
-func (m *Manager) forwardHTTP(c command, leader string) error {
-	var (
-		method string
-		path   string
-		body   []byte
-	)
-	switch c.Op {
-	case "set":
-		method = http.MethodPut
-		path = "/db/" + c.Key
-		b, err := json.Marshal(c.Value)
-		if err != nil {
-			return err
-		}
-		body = b
-	case "del":
-		method = http.MethodDelete
-		path = "/db/" + c.Key
-	case "clone":
-		method = http.MethodPost
-		path = "/clone/" + c.FromKey + "/" + c.ToKey
-	case "vacuum":
-		method = http.MethodPost
-		path = "/vacuum"
-	default:
-		return fmt.Errorf("unknown op: %s", c.Op)
-	}
-
-	req, err := http.NewRequest(method, leader+path, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	if method == http.MethodPut {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := forwardClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
-	}
-	if resp.StatusCode == http.StatusConflict {
-		var v struct {
-			Leader string `json:"leader"`
-		}
-		if err := json.Unmarshal(respBody, &v); err == nil && len(v.Leader) > 0 {
-			return &NotLeaderError{LeaderHTTPAddr: v.Leader}
-		}
-		return &NotLeaderError{LeaderHTTPAddr: leader}
-	}
-	return fmt.Errorf("leader forward failed: status=%d body=%s", resp.StatusCode, string(respBody))
 }
 
 func normalizeHTTPAddr(addr string) string {

@@ -14,32 +14,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
 	"github.com/shaunlee/simpleconf/internal/db"
 	"github.com/shaunlee/simpleconf/internal/wire"
 )
 
-// startPeer serves the peers port on a new address. HTTP requests fail the
-// test unless allowHTTP, so a test can tell the protocol was used.
-func startPeer(t *testing.T, allowHTTP bool) string {
+// startPeer serves the peers port on a new address.
+func startPeer(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux, app := newServer(ln)
-	if allowHTTP {
-		go func() { _ = app.Listener(mux, fiber.ListenConfig{DisableStartupMessage: true}) }()
-		t.Cleanup(func() { _ = app.Shutdown() })
-	} else {
-		go func() {
-			if c, err := mux.Accept(); err == nil {
-				t.Error("the peer got an HTTP connection")
-				_ = c.Close()
-			}
-		}()
-	}
-	t.Cleanup(func() { _ = mux.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = serve(ln) }()
 	return "http://" + ln.Addr().String()
 }
 
@@ -128,11 +115,11 @@ func TestApplyBatchStopsWhenRefused(t *testing.T) {
 }
 
 // Ops queued for a peer that speaks the peers protocol arrive in order, in
-// batches, without HTTP, and a large integer keeps its digits.
+// batches, and a large integer keeps its digits.
 func TestWorkerSendsOverPeersProtocol(t *testing.T) {
 	resetSyncState(t)
 	useDB(t)
-	addr := startPeer(t, false)
+	addr := startPeer(t)
 	w := workerFor(addr)
 
 	var applied atomic.Int32
@@ -168,7 +155,7 @@ func TestWorkerRetriesRefusedAndDropsRejected(t *testing.T) {
 	resetSyncState(t)
 	useDB(t)
 	fastRetry(t)
-	addr := startPeer(t, false)
+	addr := startPeer(t)
 
 	var refusals atomic.Int32
 	refusals.Store(3)
@@ -246,19 +233,17 @@ func TestWorkerResendsBatchWhenReplyIsLost(t *testing.T) {
 	}
 }
 
-// A peer from v0.7 or earlier answers hello with an HTTP 400 at once.
-func TestDialOldPeerIsUnsupported(t *testing.T) {
+// A peer from v0.7 or earlier answers hello with an HTTP 400 at once. That
+// is an error to retry, never a reason to drop a write.
+func TestDialOldPeerFails(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
 	start := time.Now()
-	if _, err := dialPeer(srv.URL); !errors.Is(err, errPeerUnsupported) {
+	if _, err := dialPeer(srv.URL); err == nil || !strings.Contains(err.Error(), "does not speak the peers protocol") {
 		t.Fatalf("dial = %v", err)
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("took %v to notice", d)
-	}
-	if _, err := dialPeer("https://example.invalid:1"); !errors.Is(err, errPeerUnsupported) {
-		t.Fatalf("https peer = %v", err)
 	}
 }
 
@@ -268,8 +253,8 @@ func TestTCPAddr(t *testing.T) {
 		"http://10.0.0.2:23457/": "10.0.0.2:23457",
 		"10.0.0.2:23457":         "10.0.0.2:23457",
 	} {
-		if got, ok := tcpAddr(in); !ok || got != want {
-			t.Fatalf("tcpAddr(%q) = %q, %v", in, got, ok)
+		if got := tcpAddr(in); got != want {
+			t.Fatalf("tcpAddr(%q) = %q want %q", in, got, want)
 		}
 	}
 }
@@ -308,7 +293,7 @@ func TestRestoreOverPeersProtocol(t *testing.T) {
 func TestQueuedRecordsFromBeforeReplay(t *testing.T) {
 	resetSyncState(t)
 	useDB(t)
-	addr := startPeer(t, false)
+	addr := startPeer(t)
 	wal := walLine(t, syncOp{Method: "PUT", Path: "/db/old", Body: []byte(`"v0.7"`), ContentType: "application/json"}) +
 		"A\n" + walLine(t, syncOp{Method: "PUT", Path: "/db/kept", Body: []byte(`1`), ContentType: "application/json"})
 	if err := os.MkdirAll(currentWALDir(), 0o755); err != nil {
@@ -344,7 +329,7 @@ func TestSlowPeerStillDrains(t *testing.T) {
 	batchTimeout, applyBudget = 200*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { batchTimeout, applyBudget = origTimeout, origBudget })
 	swapApplyOp(t, func(o op) error { time.Sleep(5 * time.Millisecond); return nil })
-	addr := startPeer(t, false)
+	addr := startPeer(t)
 	w := workerFor(addr)
 	for range 100 { // 500 ms of fsyncs, over twice the wait
 		if _, err := w.enqueue(syncOp{Method: "DELETE", Path: "/db/k"}); err != nil {
@@ -369,7 +354,7 @@ func TestServeTCPRecoversPanic(t *testing.T) {
 		}
 		return nil
 	})
-	w := workerFor(startPeer(t, false))
+	w := workerFor(startPeer(t))
 	if _, err := w.enqueue(syncOp{Method: "DELETE", Path: "/db/k"}); err != nil {
 		t.Fatal(err)
 	}

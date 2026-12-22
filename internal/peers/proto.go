@@ -15,10 +15,9 @@ import (
 	"github.com/shaunlee/simpleconf/internal/wire"
 )
 
-// The peers protocol shares the peers port with the HTTP API it replaces.
-// A connection opens with hello and the peer answers with the same line. A
-// v0.7 or older peer port only speaks HTTP and answers "HTTP/1.1 400", which
-// tells the sender to use HTTP with that peer.
+// A connection of the peers protocol opens with hello and the peer answers
+// with the same line. A peer port from v0.7 or earlier only speaks HTTP, and
+// is not supported.
 const hello = "SCP1\r\n"
 
 // Requests, after hello.
@@ -52,10 +51,6 @@ var (
 	batchTimeout = 5 * time.Second
 	applyBudget  = time.Second
 )
-
-// errPeerUnsupported means the peer's port answered hello with something
-// else: it predates the peers protocol.
-var errPeerUnsupported = errors.New("peer does not speak the peers protocol")
 
 // op is a queued write as the peers protocol carries it.
 type op struct {
@@ -167,7 +162,7 @@ func readCount(r *bufio.Reader, max int) (int, error) {
 	return int(n), nil
 }
 
-// applyBatch applies ops in order, as the HTTP routes did one at a time:
+// applyBatch applies ops in order, one at a time:
 // a write the peer refuses stops the batch, so that it and everything after
 // it are sent again; any other error drops that one write.
 func applyBatch(ops []op) batchResult {
@@ -207,8 +202,7 @@ var applyOp = func(o op) error {
 
 // serveTCP answers one connection of the peers protocol until it closes.
 func serveTCP(c net.Conn) {
-	// A panic in the db must not take the node down, as it did not over
-	// HTTP. The sender gets no reply and sends the batch again.
+	// A panic in the db must not take the node down. The sender gets no reply and sends the batch again.
 	defer func() {
 		if v := recover(); v != nil {
 			log.Printf("peers: %s: panic: %v", c.RemoteAddr(), v)
@@ -217,9 +211,12 @@ func serveTCP(c net.Conn) {
 	r := bufio.NewReader(c)
 	w := bufio.NewWriter(c)
 	got := make([]byte, len(hello))
+	// The deadline only drops connections that say nothing.
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := io.ReadFull(r, got); err != nil || string(got) != hello {
 		return
 	}
+	_ = c.SetReadDeadline(time.Time{})
 	if _, err := w.WriteString(hello); err != nil || w.Flush() != nil {
 		return
 	}
@@ -285,38 +282,38 @@ type peerConn struct {
 }
 
 // tcpAddr turns a configured peer address into host:port. Addresses are
-// written as HTTP URLs in configs from before the peers protocol; an https
-// one names a peer behind TLS, which only HTTP can reach.
-func tcpAddr(addr string) (string, bool) {
-	if strings.HasPrefix(addr, "https://") {
-		return "", false
+// written as HTTP URLs in configs from before the peers protocol.
+func tcpAddr(addr string) string {
+	if _, rest, ok := strings.Cut(addr, "://"); ok {
+		addr = rest
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(addr, "http://"), "/"), true
+	return strings.TrimSuffix(addr, "/")
 }
 
 func dialPeer(addr string) (*peerConn, error) {
-	host, ok := tcpAddr(addr)
-	if !ok {
-		return nil, errPeerUnsupported
-	}
+	host := tcpAddr(addr)
 	c, err := net.DialTimeout("tcp", host, helloTimeout)
 	if err != nil {
 		return nil, err
 	}
 	pc := &peerConn{c: c, r: bufio.NewReader(c), w: bufio.NewWriter(c)}
 	_ = c.SetDeadline(time.Now().Add(helloTimeout))
-	if _, err := pc.w.WriteString(hello); err != nil || pc.w.Flush() != nil {
+	if _, err := pc.w.WriteString(hello); err != nil {
 		_ = c.Close()
-		return nil, fmt.Errorf("peers: sending hello to %s failed", host)
+		return nil, err
+	}
+	if err := pc.w.Flush(); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("sending hello to %s: %w", host, err)
 	}
 	got := make([]byte, len(hello))
-	if _, err := io.ReadFull(pc.r, got); err != nil || string(got) != hello {
+	if _, err := io.ReadFull(pc.r, got); err != nil {
 		_ = c.Close()
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return nil, err
-		}
-		return nil, errPeerUnsupported
+		return nil, fmt.Errorf("no hello from %s: %w", host, err)
+	}
+	if string(got) != hello {
+		_ = c.Close()
+		return nil, fmt.Errorf("%s does not speak the peers protocol (v0.7 or earlier?)", host)
 	}
 	_ = c.SetDeadline(time.Time{})
 	return pc, nil

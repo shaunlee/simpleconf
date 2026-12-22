@@ -363,7 +363,7 @@ peers:
 ```
 
 Addresses may also be written `http://10.0.0.2:23457`, as configs from before
-v0.8 do. A node still on v0.7 or earlier needs that form.
+v0.8 do.
 
 - On start, a node with an empty document, such as a new node or one whose
   data directory was replaced, copies the document from the first peer that
@@ -379,10 +379,9 @@ v0.8 do. A node still on v0.7 or earlier needs that form.
   is down every write adds its path and body to the queue, on disk and in
   memory. A write a peer rejects as invalid is dropped.
 - Nodes send each other queued writes over their own protocol on the peers
-  port, up to 256 in one round trip. A node from v0.7 or earlier only takes
-  HTTP on that port; a newer node notices and sends to it over HTTP, one write
-  at a time, and still accepts HTTP from it, so the nodes can be upgraded one
-  at a time.
+  port, up to 256 in one round trip. Nodes from v0.7 or earlier only speak
+  HTTP there and cannot exchange writes with this version: upgrade every node
+  to v0.8 first. Writes stay queued until the peer can take them.
 - Nothing resolves conflicts. Two nodes that change the same key at about the
   same time can end up with different values.
 

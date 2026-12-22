@@ -1,111 +1,13 @@
 package peers
 
 import (
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func TestSyncUpdateAndDelete(t *testing.T) {
-	resetSyncState(t)
-	origPeers := peerAddresses()
-	defer Configure(origPeers)
-
-	var (
-		mu           sync.Mutex
-		updateMethod string
-		updatePath   string
-		updateBody   string
-		deleteMethod string
-		deletePath   string
-		updateCalled bool
-		deleteCalled bool
-	)
-
-	var srv *httptest.Server
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				msg := strings.ToLower(fmt.Sprint(r))
-				if strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "failed to listen on a port") {
-					t.Skipf("skipping network integration test in restricted environment: %v", r)
-				}
-				panic(r)
-			}
-		}()
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/db/bench.flag"):
-				b, _ := io.ReadAll(r.Body)
-				_ = r.Body.Close()
-				mu.Lock()
-				updateMethod = r.Method
-				updatePath = r.URL.Path
-				updateBody = strings.TrimSpace(string(b))
-				updateCalled = true
-				mu.Unlock()
-				w.WriteHeader(http.StatusAccepted)
-			case strings.HasPrefix(r.URL.Path, "/db/bench.old"):
-				mu.Lock()
-				deleteMethod = r.Method
-				deletePath = r.URL.Path
-				deleteCalled = true
-				mu.Unlock()
-				w.WriteHeader(http.StatusAccepted)
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		}))
-	}()
-	defer srv.Close()
-
-	Configure([]string{srv.URL})
-
-	SyncUpdate("bench.flag", true)
-	SyncDelete("bench.old")
-
-	if !waitFor(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return updateCalled && deleteCalled
-	}) {
-		mu.Lock()
-		defer mu.Unlock()
-		t.Fatalf("expected sync calls to complete, update=%v delete=%v", updateCalled, deleteCalled)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if !updateCalled {
-		t.Fatalf("SyncUpdate did not call peer endpoint")
-	}
-	if updateMethod != http.MethodPut {
-		t.Fatalf("SyncUpdate method mismatch: got %q want %q", updateMethod, http.MethodPut)
-	}
-	if updatePath != "/db/bench.flag" {
-		t.Fatalf("SyncUpdate path mismatch: got %q", updatePath)
-	}
-	if updateBody != "true" {
-		t.Fatalf("SyncUpdate body mismatch: got %q want %q", updateBody, "true")
-	}
-
-	if !deleteCalled {
-		t.Fatalf("SyncDelete did not call peer endpoint")
-	}
-	if deleteMethod != http.MethodDelete {
-		t.Fatalf("SyncDelete method mismatch: got %q want %q", deleteMethod, http.MethodDelete)
-	}
-	if deletePath != "/db/bench.old" {
-		t.Fatalf("SyncDelete path mismatch: got %q", deletePath)
-	}
-}
 
 func TestSyncUpdatePersistsWALWhenPeerUnavailable(t *testing.T) {
 	resetSyncState(t)

@@ -1,22 +1,23 @@
 package peers
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	"github.com/shaunlee/simpleconf/internal/cluster"
 	"github.com/shaunlee/simpleconf/internal/db"
+	"github.com/shaunlee/simpleconf/internal/wire"
 )
 
 func eventually(t *testing.T, within time.Duration, fn func() bool) bool {
@@ -31,35 +32,40 @@ func eventually(t *testing.T, within time.Duration, fn func() bool) bool {
 	return fn()
 }
 
-// recorder is a fake peer that logs each request. fail(path, n), given the
-// path and how many times it has been requested, picks a failure; failStatus
-// is the status sent for one, 500 by default.
+// recorder is a peer that logs each op it is sent instead of applying it.
+// fail, given the op's key and how many times it has been sent, picks the
+// error to answer with.
 type recorder struct {
-	mu         sync.Mutex
-	reqs       []string
-	fail       func(path string, n int) bool
-	failStatus int
+	mu   sync.Mutex
+	reqs []string
+	fail func(key string, n int) error
 }
 
-func (r *recorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	r.mu.Lock()
-	r.reqs = append(r.reqs, req.Method+" "+req.URL.Path)
-	n := 0
-	for _, s := range r.reqs {
-		if strings.HasSuffix(s, " "+req.URL.Path) {
-			n++
+// startRecorder serves r on the peers port and returns its address.
+func startRecorder(t *testing.T, r *recorder) string {
+	t.Helper()
+	swapApplyOp(t, func(o op) error {
+		s := string(o.kind)
+		for _, part := range []string{o.key, o.to, string(o.raw)} {
+			if part != "" {
+				s += " " + part
+			}
 		}
-	}
-	r.mu.Unlock()
-	if r.fail != nil && r.fail(req.URL.Path, n) {
-		status := r.failStatus
-		if status == 0 {
-			status = http.StatusInternalServerError
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.reqs = append(r.reqs, s)
+		n := 0
+		for _, q := range r.reqs {
+			if q == s {
+				n++
+			}
 		}
-		w.WriteHeader(status)
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
+		if r.fail != nil {
+			return r.fail(o.key, n)
+		}
+		return nil
+	})
+	return startPeer(t)
 }
 
 func (r *recorder) requests() []string {
@@ -78,28 +84,48 @@ func (r *recorder) count(req string) int {
 	return n
 }
 
+// documentPeer answers hello and then every request with doc.
+func documentPeer(t *testing.T, doc string, asked *atomic.Bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			asked.Store(true)
+			w := bufio.NewWriter(c)
+			_, _ = w.WriteString(hello)
+			_ = wire.WriteFrame(w, []byte(doc))
+			_ = w.Flush()
+			_, _ = io.CopyN(io.Discard, c, int64(len(hello)+1))
+			_ = c.Close()
+		}
+	}()
+	return ln.Addr().String()
+}
+
 func TestRestore(t *testing.T) {
 	resetSyncState(t)
 	useDB(t)
 
 	Restore(nil)
 
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "not json")
-	}))
-	defer bad.Close()
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/db" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		io.WriteString(w, `{"k":"v"}`)
-	}))
-	defer good.Close()
+	var badAsked, goodAsked atomic.Bool
+	bad := documentPeer(t, "not json", &badAsked)
+	good := documentPeer(t, `{"k":"v"}`, &goodAsked)
 
-	Restore([]string{"http://127.0.0.1:1", bad.URL, good.URL})
+	Restore([]string{"http://127.0.0.1:1", bad, good})
 	if got := db.Get("k"); got != `"v"` {
 		t.Fatalf("restored k = %q", got)
+	}
+	if !badAsked.Load() {
+		t.Fatal("the peers should be tried in order")
 	}
 }
 
@@ -112,13 +138,7 @@ func TestRestoreKeepsExistingData(t *testing.T) {
 		t.Fatal(err)
 	}
 	var asked atomic.Bool
-	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked.Store(true)
-		io.WriteString(w, `{}`)
-	}))
-	defer empty.Close()
-
-	Restore([]string{empty.URL})
+	Restore([]string{documentPeer(t, `{}`, &asked)})
 	if got := db.Get(""); got != `{"mine":1}` {
 		t.Fatalf("document = %s, want it kept", got)
 	}
@@ -127,42 +147,24 @@ func TestRestoreKeepsExistingData(t *testing.T) {
 	}
 }
 
-func TestSyncCloneAndVacuum(t *testing.T) {
+func TestSyncWrites(t *testing.T) {
 	resetSyncState(t)
 	rec := &recorder{}
-	srv := httptest.NewServer(rec)
-	defer srv.Close()
-	Configure([]string{srv.URL})
+	Configure([]string{startRecorder(t, rec)})
 
-	SyncClone("a", "b")
+	SyncUpdate("flag", true)
+	SyncWrite(cluster.Write{Op: "set", Key: "n", Raw: []byte(`{"big":9007199254740993}`)})
+	SyncWrite(cluster.Write{Op: "del", Key: "old"})
+	SyncWrite(cluster.Write{Op: "clone", FromKey: "a", ToKey: "b"})
+	SyncWrite(cluster.Write{Op: "vacuum"}) // not replicated
 	SyncVacuum()
 
-	want := []string{"POST /clone/a/b", "POST /vacuum"}
-	if !eventually(t, 2*time.Second, func() bool { return len(rec.requests()) == len(want) }) {
+	want := []string{"s flag true", `s n {"big":9007199254740993}`, "d old", "c a b", "v"}
+	if !eventually(t, 2*time.Second, func() bool { return len(rec.requests()) >= len(want) }) {
 		t.Fatalf("peer got %q want %q", rec.requests(), want)
 	}
-	for i, got := range rec.requests() {
-		if got != want[i] {
-			t.Fatalf("request %d = %q want %q", i, got, want[i])
-		}
-	}
-}
-
-func TestSyncRetriesThenSucceeds(t *testing.T) {
-	resetSyncState(t)
-	rec := &recorder{fail: func(path string, n int) bool { return n <= 2 }}
-	srv := httptest.NewServer(rec)
-	defer srv.Close()
-	Configure([]string{srv.URL})
-
-	SyncVacuum()
-
-	w := workerFor(srv.URL)
-	if !eventually(t, 2*time.Second, func() bool {
-		_, pending := w.peek()
-		return rec.count("POST /vacuum") == 3 && !pending
-	}) {
-		t.Fatalf("peer got %q, want three attempts and an empty queue", rec.requests())
+	if got := rec.requests(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("peer got %q want %q", got, want)
 	}
 }
 
@@ -178,22 +180,25 @@ func fastRetry(t *testing.T) {
 	})
 }
 
-func TestSyncKeepsRetryingUnreachablePeer(t *testing.T) {
+func TestSyncKeepsRetryingRefusingPeer(t *testing.T) {
 	resetSyncState(t)
 	fastRetry(t)
-	// Fail well past warnAfter, then recover.
-	rec := &recorder{fail: func(path string, n int) bool { return path == "/db/flaky" && n <= 3*warnAfter }}
-	srv := httptest.NewServer(rec)
-	defer srv.Close()
-	Configure([]string{srv.URL})
+	// Refuse well past warnAfter, then recover.
+	rec := &recorder{fail: func(key string, n int) error {
+		if key == "flaky" && n <= 3*warnAfter {
+			return db.ErrWritesRefused
+		}
+		return nil
+	}}
+	Configure([]string{startRecorder(t, rec)})
 
 	SyncDelete("flaky")
 	SyncVacuum()
 
-	if !eventually(t, 5*time.Second, func() bool { return rec.count("POST /vacuum") == 1 }) {
+	if !eventually(t, 5*time.Second, func() bool { return rec.count("v") == 1 }) {
 		t.Fatalf("queue did not drain: peer got %d requests", len(rec.requests()))
 	}
-	if got, want := rec.count("DELETE /db/flaky"), 3*warnAfter+1; got != want {
+	if got, want := rec.count("d flaky"), 3*warnAfter+1; got != want {
 		t.Fatalf("attempts at the failing op = %d want %d", got, want)
 	}
 }
@@ -201,86 +206,22 @@ func TestSyncKeepsRetryingUnreachablePeer(t *testing.T) {
 func TestSyncDropsRejectedOp(t *testing.T) {
 	resetSyncState(t)
 	fastRetry(t)
-	rec := &recorder{
-		fail:       func(path string, n int) bool { return path == "/db/bad" },
-		failStatus: http.StatusUnprocessableEntity,
-	}
-	srv := httptest.NewServer(rec)
-	defer srv.Close()
-	Configure([]string{srv.URL})
+	rec := &recorder{fail: func(key string, n int) error {
+		if key == "bad" {
+			return errors.New("invalid path")
+		}
+		return nil
+	}}
+	Configure([]string{startRecorder(t, rec)})
 
 	SyncDelete("bad")
 	SyncVacuum()
 
-	if !eventually(t, 2*time.Second, func() bool { return rec.count("POST /vacuum") == 1 }) {
+	if !eventually(t, 2*time.Second, func() bool { return rec.count("v") == 1 }) {
 		t.Fatalf("queue blocked behind a rejected op: %q", rec.requests())
 	}
-	if got := rec.count("DELETE /db/bad"); got != 1 {
+	if got := rec.count("d bad"); got != 1 {
 		t.Fatalf("a rejected op was sent %d times, want once", got)
-	}
-}
-
-func TestIsRejected(t *testing.T) {
-	cases := []struct {
-		err  error
-		want bool
-	}{
-		{errors.New("connection refused"), false},
-		{&statusError{code: 400}, true},
-		{&statusError{code: 404}, true},
-		{&statusError{code: 422}, true},
-		{&statusError{code: 408}, false},
-		{&statusError{code: 429}, false},
-		{&statusError{code: 500}, false},
-		{&statusError{code: 503}, false},
-	}
-	for _, c := range cases {
-		if got := isRejected(c.err); got != c.want {
-			t.Fatalf("isRejected(%v) = %v want %v", c.err, got, c.want)
-		}
-	}
-}
-
-func TestSyncWriteSendsRawText(t *testing.T) {
-	resetSyncState(t)
-	type req struct{ method, path, ctype, body string }
-	var (
-		mu   sync.Mutex
-		reqs []req
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		reqs = append(reqs, req{r.Method, r.URL.Path, r.Header.Get("Content-Type"), string(b)})
-		mu.Unlock()
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
-	Configure([]string{srv.URL})
-
-	SyncWrite(cluster.Write{Op: "set", Key: "n", Raw: []byte(`{"big":9007199254740993}`)})
-	SyncWrite(cluster.Write{Op: "del", Key: "old"})
-	SyncWrite(cluster.Write{Op: "clone", FromKey: "a", ToKey: "b"})
-	SyncWrite(cluster.Write{Op: "vacuum"}) // not replicated
-
-	want := []req{
-		{http.MethodPut, "/db/n", "application/json", `{"big":9007199254740993}`},
-		{http.MethodDelete, "/db/old", "", ""},
-		{http.MethodPost, "/clone/a/b", "", ""},
-	}
-	if !eventually(t, 2*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(reqs) >= len(want) }) {
-		t.Fatalf("peer got %v", reqs)
-	}
-	time.Sleep(50 * time.Millisecond) // anything extra would have arrived by now
-	mu.Lock()
-	defer mu.Unlock()
-	if len(reqs) != len(want) {
-		t.Fatalf("peer got %d requests %v, want %d", len(reqs), reqs, len(want))
-	}
-	for i := range want {
-		if reqs[i] != want[i] {
-			t.Fatalf("request %d = %+v want %+v", i, reqs[i], want[i])
-		}
 	}
 }
 
@@ -384,22 +325,6 @@ func TestLoadWALErrors(t *testing.T) {
 	}
 	if err := w.loadWAL(); err == nil {
 		t.Fatal("a directory in place of the WAL should fail")
-	}
-}
-
-func TestDoRequestBadURL(t *testing.T) {
-	if _, err := doRequest(syncOp{Method: http.MethodGet, Path: "/db"}, "http://[::1"); err == nil {
-		t.Fatal("malformed peer URL should fail")
-	}
-}
-
-func TestReadBody(t *testing.T) {
-	if body, err := readBody(&http.Response{}); body != "" || err != nil {
-		t.Fatalf("nil body = %q, %v", body, err)
-	}
-	resp := &http.Response{Body: io.NopCloser(iotest.ErrReader(errors.New("read failed")))}
-	if _, err := readBody(resp); err == nil {
-		t.Fatal("readBody should return the read error")
 	}
 }
 

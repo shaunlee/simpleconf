@@ -9,12 +9,12 @@
 
 - When `raft.enabled=true`, nodes form a Raft cluster.
 - Leader applies commands through Raft log replication.
-- Followers optionally forward write requests to leader when `raft.forward=true`. Node-to-node traffic uses only the Raft port: a connection that opens with the byte `F` carries forwarded writes (`internal/cluster/forward.go`), any other is hashicorp/raft's. A leader from v0.6 or earlier closes such a connection, and the follower then falls back to the leader's HTTP address if one is configured.
+- Followers optionally forward write requests to leader when `raft.forward=true`. Node-to-node traffic uses only the Raft port: a connection that opens with the byte `F` carries forwarded writes (`internal/cluster/forward.go`), any other is hashicorp/raft's.
 
 ## Non-Raft mode
 
-- When `raft.enabled=false`, the service can use legacy `peers` sync behavior. Queued writes go to each peer in batches over the peers protocol (`internal/peers/proto.go`), on the peers port: a connection that opens with `SCP1\r\n` speaks it, any other is HTTP, kept for peers from v0.7 and earlier. A sender whose `SCP1\r\n` gets an HTTP reply uses HTTP with that peer for 30 seconds before trying again.
-- `internal/wire` holds what both node-to-node protocols share: length-prefixed frames and the listener that splits a port by first byte.
+- When `raft.enabled=false`, the service can use legacy `peers` sync behavior. Queued writes go to each peer in batches over the peers protocol (`internal/peers/proto.go`), on the peers port. A connection opens with `SCP1\r\n`; one that opens with anything else is closed.
+- `internal/wire` holds what both node-to-node protocols share: length-prefixed frames and the listener that splits the Raft port by first byte.
 
 ## Durability
 

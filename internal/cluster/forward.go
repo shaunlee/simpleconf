@@ -4,10 +4,8 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -29,11 +27,6 @@ const (
 
 // maxForwardFrame bounds a request or reply read from the network.
 const maxForwardFrame = 64 << 20
-
-// errForwardUnsupported means the node dropped a fresh forwarding connection
-// without a reply, as a v0.6 node does: its Raft transport reads 'F' as an
-// unknown RPC type and closes the connection.
-var errForwardUnsupported = errors.New("leader does not accept forwarded writes over the raft port")
 
 // muxLayer is the StreamLayer given to the Raft transport: the Raft port,
 // split by first byte between Raft and forwarded writes.
@@ -122,33 +115,11 @@ type forwardConn struct {
 	w *bufio.Writer
 }
 
-// forwardPool keeps idle forwarding connections per address, and remembers
-// the addresses that turned out not to accept them.
+// forwardPool keeps idle forwarding connections per address.
 type forwardPool struct {
-	mu          sync.Mutex
-	idle        map[string][]*forwardConn
-	unsupported map[string]time.Time // until when to go straight to HTTP
-	closed      bool
-}
-
-// retryUnsupported is how long a follower sends writes for a v0.6 leader
-// over HTTP before trying its Raft port again. Each try costs a round trip
-// and an error in that leader's log, but the leader may have been upgraded.
-const retryUnsupported = 30 * time.Second
-
-func (p *forwardPool) isUnsupported(addr string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return time.Now().Before(p.unsupported[addr])
-}
-
-func (p *forwardPool) markUnsupported(addr string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.unsupported == nil {
-		p.unsupported = map[string]time.Time{}
-	}
-	p.unsupported[addr] = time.Now().Add(retryUnsupported)
+	mu     sync.Mutex
+	idle   map[string][]*forwardConn
+	closed bool
 }
 
 const maxIdleForward = 4
@@ -206,9 +177,6 @@ func dialForward(addr string) (*forwardConn, error) {
 // forwardTCP sends one command to the node at addr, its Raft address. A
 // pooled connection the leader has since closed is replaced once.
 func (m *Manager) forwardTCP(addr string, req []byte) error {
-	if m.fwd.isUnsupported(addr) {
-		return errForwardUnsupported
-	}
 	if fc := m.fwd.get(addr); fc != nil {
 		sent, err := roundTrip(fc, req)
 		if sent {
@@ -224,11 +192,7 @@ func (m *Manager) forwardTCP(addr string, req []byte) error {
 	sent, err := roundTrip(fc, req)
 	if !sent {
 		_ = fc.c.Close()
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) {
-			m.fwd.markUnsupported(addr)
-			return errForwardUnsupported
-		}
-		return err
+		return fmt.Errorf("forwarding to the leader at %s: %w", addr, err)
 	}
 	m.fwd.put(addr, fc)
 	return err
@@ -263,8 +227,4 @@ func roundTrip(fc *forwardConn, req []byte) (sent bool, err error) {
 		return true, errors.New(string(msg))
 	}
 	return false, fmt.Errorf("unknown forward reply %d", status)
-}
-
-func isConnReset(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
