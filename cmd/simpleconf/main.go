@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -75,11 +76,6 @@ func main() {
 			log.Panic(err)
 		}
 	}()
-	defer func() {
-		if err := app.ShutdownWithTimeout(shutdownTimeout); err != nil {
-			log.Printf("http shutdown: %v", err)
-		}
-	}()
 
 	tcpApp := tcpapi.New()
 	tcpApp.Auth, tcpApp.TLS = cfg.Auth, cfg.TLS
@@ -91,7 +87,16 @@ func main() {
 			}
 		}()
 	}
-	defer tcpApp.Shutdown()
+	// Both at once: one after the other, their timeouts would add up to the
+	// ten seconds after which docker stop kills the process.
+	defer func() {
+		var wg sync.WaitGroup
+		wg.Go(tcpApp.Shutdown)
+		if err := app.ShutdownWithTimeout(shutdownTimeout); err != nil {
+			log.Printf("http shutdown: %v", err)
+		}
+		wg.Wait()
+	}()
 
 	log.Println("http server listening on", cfg.Listen)
 	ch := make(chan os.Signal, 1)

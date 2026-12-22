@@ -186,12 +186,14 @@ func quoteJSONString(s string) string {
 }
 
 // ErrWritesRefused is returned for a write made while the AOF cannot be
-// written, under db.fsync everysec or no. Reads still work, and writes are
-// accepted again once the pending records reach the file.
+// written: after Close(true), or while the disk fails under db.fsync everysec or no.
+// Reads still work. After a failure, writes are accepted again once the
+// pending records reach the file.
 var ErrWritesRefused = errors.New("writes refused: the append-only file cannot be written")
 
 var (
 	writesRefused atomic.Bool
+	closed        atomic.Bool // from Close(true) until the next Init
 
 	// Replaced by tests to simulate a failing disk and to observe an exit.
 	writeFile = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
@@ -201,7 +203,7 @@ var (
 )
 
 func checkWritable() error {
-	if aofEnabled && writesRefused.Load() {
+	if aofEnabled && (writesRefused.Load() || closed.Load()) {
 		return ErrWritesRefused
 	}
 	return nil
@@ -586,6 +588,7 @@ func Init(dir string) {
 	}
 
 	persistExit = make(chan struct{})
+	closed.Store(false)
 	go persist()
 	log.Println("db loaded")
 }
@@ -806,8 +809,13 @@ func syncDir(dir string) {
 	}
 }
 
+// Close stops the writer and closes the AOF. With exit, for a process about to
+// end, it first refuses further writes and vacuums.
 func Close(exit ...bool) {
 	if len(exit) > 0 && exit[0] {
+		// First, so that a write already past checkWritable is still queued
+		// ahead of the vacuum.
+		closed.Store(true)
 		log.Println("closing db ...")
 		if aofEnabled {
 			wg.Wait()
