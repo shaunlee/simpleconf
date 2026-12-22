@@ -10,7 +10,7 @@ import (
 	"github.com/shaunlee/simpleconf/internal/cluster"
 )
 
-const version = "v0.8.0"
+const version = "v0.9.0"
 
 // New builds the client API. With a nil a every request is allowed.
 func New(a *auth.Auth) *fiber.App {
