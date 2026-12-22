@@ -108,7 +108,7 @@ func TestForwardOverRaftPort(t *testing.T) {
 	}
 	// The nodes share the document of this process, so one that lags can set
 	// fwd again before it gets to the del.
-	for deadline := time.Now().Add(5 * time.Second); db.Get("") != `{"copy":"v"}`; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); db.Get("fwd") != "" || db.Get("copy") != `"v"`; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("document = %s", db.Get(""))
 		}
