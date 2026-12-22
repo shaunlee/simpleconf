@@ -308,7 +308,9 @@ node_tls:                         # the Raft and peers ports
 ```
 
 A section that is empty, incomplete or has a key simpleconf does not know
-stops the server from starting.
+stops the server from starting. A misspelt section name is only warned about,
+so check the log line at startup that says which of the three are on. They
+need v0.9.0: older versions ignore them and start open.
 
 ### Tokens
 
@@ -326,6 +328,11 @@ curl -H 'Authorization: Bearer change-me-web' localhost:23456/db/product
   also allows reading.
 - Everything not listed is refused. There are no rules that take a permission
   away.
+- Two writes reach outside the path they name, as they do without tokens.
+  Setting `app.flags.x` when `app` holds a plain value, such as a number,
+  replaces that value with an object. Deleting an array element moves the ones
+  after it down, so a rule such as `list.0` then covers a different element.
+  Give rules paths made of object keys.
 - Reading or watching the whole document needs `read: ["*"]`; a vacuum needs
   `write: ["*"]`. A clone needs to read its source and write its target.
 - A [query](#key-paths) is allowed if the plain keys it starts with are:

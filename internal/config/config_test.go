@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -151,5 +152,15 @@ func TestTLSFiles(t *testing.T) {
 	c := load(t, fmt.Sprintf("tls: {cert: %q, key: %q}\nnode_tls: {cert: %q, key: %q, ca: %q}\n", cert, key, cert, key, ca.File))
 	if c.TLS == nil || c.NodeTLSServer == nil || c.NodeTLSClient == nil || c.Raft.NodeTLSServer != c.NodeTLSServer || c.Raft.NodeTLSClient != c.NodeTLSClient {
 		t.Fatalf("TLS settings missing: %+v", c)
+	}
+}
+
+func TestUnknownSectionIsWarnedAbout(t *testing.T) {
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	load(t, "listen: :1\nauht: {token: x}\nDB: {dir: /x}\n")
+	if got := buf.String(); strings.Count(got, "warning") != 1 || !strings.Contains(got, `"auht"`) {
+		t.Fatalf("log = %q", got)
 	}
 }

@@ -27,7 +27,7 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 
-	warnInsecure(cfg)
+	logSecurity(cfg)
 
 	if cfg.Raft.Enabled {
 		db.DisableAOF()
@@ -98,8 +98,11 @@ func main() {
 	<-ch
 }
 
-// warnInsecure logs settings that leave a way around the tokens.
-func warnInsecure(cfg *config.Config) {
+// logSecurity says which protections are on, so that a misspelt section is
+// noticed, and warns of settings that leave a way around the tokens.
+func logSecurity(cfg *config.Config) {
+	onOff := map[bool]string{true: "on", false: "off"}
+	log.Println("auth", onOff[cfg.Auth != nil], "- tls", onOff[cfg.TLS != nil], "- node_tls", onOff[cfg.NodeTLSServer != nil])
 	if cfg.Auth == nil {
 		return
 	}

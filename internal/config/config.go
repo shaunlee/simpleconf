@@ -89,6 +89,11 @@ func loadSecurity(v *viper.Viper, c *Config) error {
 	if err != nil {
 		return err
 	}
+	for k := range present {
+		if !slices.Contains(topLevel, k) {
+			log.Printf("warning: config: unknown setting %q is ignored", k)
+		}
+	}
 	hasAuth, err := section(v, present, "auth", "token", "tokens")
 	if err != nil {
 		return err
@@ -134,6 +139,12 @@ func loadSecurity(v *viper.Viper, c *Config) error {
 		c.Raft.NodeTLSServer, c.Raft.NodeTLSClient = c.NodeTLSServer, c.NodeTLSClient
 	}
 	return nil
+}
+
+// topLevel lists every setting Load reads at the top of the file.
+var topLevel = []string{
+	"listen", "db", "db_dir", "tcp", "tcp_listen", "raft", "peers", "peers_listen",
+	"auth", "auth_token", "tls", "node_tls",
 }
 
 // topLevelKeys returns the sections of the config file, in lower case. viper

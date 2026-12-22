@@ -110,7 +110,7 @@
       <h1>One JSON document.<br>Every service reads it.</h1>
       <p class="hero-lede">Clients read and write paths such as product.name over HTTP or a line-based TCP protocol. Writes go to an append-only file, and several nodes can run as a Raft cluster.</p>
       <div class="chip">
-        <code><span class="prompt">$</span> <span id="cmd-run">docker run -p 23456:23456 shonhen/simpleconf</span></code>
+        <code><span class="prompt">$</span> <span id="cmd-run">docker run -p 127.0.0.1:23456:23456 shonhen/simpleconf</span></code>
         <button class="copy" type="button" data-copy="cmd-run" aria-label="Copy the docker command"><svg><use href="#copy"/></svg></button>
       </div>
       <div class="actions">

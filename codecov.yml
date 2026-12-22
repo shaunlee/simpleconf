@@ -2,3 +2,5 @@
 # internal/ and is covered there.
 ignore:
   - "cmd/**"
+  # Test helpers only.
+  - "internal/tlsconf/tlstest/**"
