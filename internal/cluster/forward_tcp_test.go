@@ -14,13 +14,22 @@ import (
 
 // startCluster starts n nodes that know each other only by Raft address:
 // none has an HTTP address. The first bootstraps the cluster.
-func startCluster(t *testing.T, n int) []*Manager {
+func startCluster(t testing.TB, n int) []*Manager {
 	t.Helper()
 	return startClusterTLS(t, n, nil, nil)
 }
 
-func startClusterTLS(t *testing.T, n int, server, client *tls.Config) []*Manager {
+func startClusterTLS(t testing.TB, n int, server, client *tls.Config) []*Manager {
 	t.Helper()
+	ms, _ := startClusterConfigs(t, n, server, client)
+	return ms
+}
+
+// startClusterConfigs also returns each node's config by its ID, to start it
+// again with.
+func startClusterConfigs(t testing.TB, n int, server, client *tls.Config) ([]*Manager, map[string]Config) {
+	t.Helper()
+	cfgs := map[string]Config{}
 	addrs := make([]string, n)
 	peers := make([]Peer, n)
 	for i := range n {
@@ -29,7 +38,7 @@ func startClusterTLS(t *testing.T, n int, server, client *tls.Config) []*Manager
 	}
 	ms := make([]*Manager, n)
 	for i := range n {
-		m, err := Start(Config{
+		cfg := Config{
 			Enabled:   true,
 			Forward:   true,
 			NodeID:    peers[i].ID,
@@ -40,18 +49,20 @@ func startClusterTLS(t *testing.T, n int, server, client *tls.Config) []*Manager
 
 			NodeTLSServer: server,
 			NodeTLSClient: client,
-		})
+		}
+		cfgs[cfg.NodeID] = cfg
+		m, err := Start(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(m.Shutdown)
 		ms[i] = m
 	}
-	return ms
+	return ms, cfgs
 }
 
 // leaderAndFollower waits until every node knows the leader.
-func leaderAndFollower(t *testing.T, ms []*Manager) (leader, follower *Manager) {
+func leaderAndFollower(t testing.TB, ms []*Manager) (leader, follower *Manager) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -95,8 +106,12 @@ func TestForwardOverRaftPort(t *testing.T) {
 	if err := follower.apply(command{Op: "del", Key: "fwd"}); err != nil {
 		t.Fatal(err)
 	}
-	if db.Get("fwd") != "" || db.Get("copy") != `"v"` {
-		t.Fatalf("document = %s", db.Get(""))
+	// The nodes share the document of this process, so one that lags can set
+	// fwd again before it gets to the del.
+	for deadline := time.Now().Add(5 * time.Second); db.Get("") != `{"copy":"v"}`; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("document = %s", db.Get(""))
+		}
 	}
 
 	// One connection carried all three writes.
