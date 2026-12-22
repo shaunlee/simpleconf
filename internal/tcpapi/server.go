@@ -165,6 +165,8 @@ func (p *Server) handle(conn net.Conn) {
 		case '=':
 			if key := string(l[1:]); !grant.CanRead(key) {
 				err = writeDenied(writer)
+			} else if rerr := cluster.CheckReady(); rerr != nil {
+				err = writeResult(writer, rerr)
 			} else {
 				err = writeBulk(writer, db.Get(key))
 			}
@@ -208,6 +210,10 @@ func (p *Server) handle(conn net.Conn) {
 			key := string(l[1:])
 			if !grant.CanRead(key) {
 				err = writeDenied(writer)
+				break
+			}
+			if rerr := cluster.CheckReady(); rerr != nil {
+				err = writeResult(writer, rerr)
 				break
 			}
 			w, werr := db.Watch(key)

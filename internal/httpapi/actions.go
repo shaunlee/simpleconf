@@ -8,6 +8,17 @@ import (
 	"github.com/shaunlee/simpleconf/internal/db"
 )
 
+// whenReady answers 503 until this node has loaded its data.
+func whenReady(h fiber.Handler) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if err := cluster.CheckReady(); err != nil {
+			c.Set(fiber.HeaderRetryAfter, "1")
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": err.Error()})
+		}
+		return h(c)
+	}
+}
+
 func whole(c fiber.Ctx) error {
 	c.Set("Content-Type", "application/json")
 	return c.SendString(db.Get(""))

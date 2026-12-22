@@ -116,6 +116,7 @@ A value is stored as the JSON text the client sent, so an integer such as
 | Method and path | Does | Success |
 | --- | --- | --- |
 | `GET /` | the node's role and the version; the role is `leader`, `follower` or `candidate` under Raft, `peer` in peers mode, `standalone` otherwise | `200` |
+| `GET /ready` | whether this node answers reads yet; see [Raft cluster](#raft-cluster) | `200 {"ready":true}` |
 | `GET /db` | the whole document | `200` |
 | `GET /db/:key` | the value at a key path; an empty body if there is none | `200` |
 | `PUT /db/:key` | set the value at a key path; the body is raw JSON | `202 {"ok":true}` |
@@ -129,7 +130,8 @@ Writes can fail with `422` for a body that is not valid JSON, `400` for a path
 that cannot be written (such as a non-numeric index into an array), `503`
 while the append-only file cannot be written (see [Durability](#durability)),
 and, in a Raft cluster, `409` from a follower that does not forward writes.
-With [authentication](#security) on, any request but `GET /` can fail with
+Reads and watches can fail with `503` on a Raft node that has just started.
+With [authentication](#security) on, any request but `GET /` and `GET /ready` can fail with
 `401` for a missing or unknown token and `403` for one that does not allow it.
 Each error body is `{"error":"..."}`.
 
@@ -196,7 +198,9 @@ client sends anything more or closes its sending side.
 A watch reports states rather than writes. When a key is written several times
 in quick succession the values in between may be skipped, but the last one
 always arrives. A client that lost its connection opens the watch again and
-gets the current value, so it has nothing to resume from. A write that leaves
+gets the current value, so it has nothing to resume from. A browser's
+`EventSource` does not retry after a `503`, which a Raft node that has just
+started answers, so open a new one then. A write that leaves
 the value as it was sends nothing. Only plain key paths can be watched, not
 queries. On a Raft follower the value is the one that follower has applied.
 
@@ -337,7 +341,7 @@ curl -H 'Authorization: Bearer change-me-web' localhost:23456/db/product
   `write: ["*"]`. A clone needs to read its source and write its target.
 - A [query](#key-paths) is allowed if the plain keys it starts with are:
   `product.*.id` needs `product`, and `*.id` needs `"*"`.
-- `GET /` needs no token, so that health checks can use it.
+- `GET /` and `GET /ready` need no token, so that health checks can use them.
 
 Tokens are stored as written in `configs/config.yml`; make the file readable
 by the server alone. They are read at startup, so changing one takes a
@@ -481,6 +485,18 @@ and TCP ports are for clients. With `raft.forward: false` a follower refuses
 the write instead and names the leader's `http_addr`. Reads are answered by the node that
 receives them, so a follower can briefly return a value the leader has already
 replaced.
+
+A node that has just started does not have its data until it has heard from a
+leader and applied the log. Until then it answers reads and watches with `503`,
+or `-ERR not ready` over TCP, so that a stored key is not taken for a deleted
+one. That usually takes about a second or less, and several seconds for a node
+that missed many writes. While a majority of the nodes is down there is no
+leader, and it lasts until there is one.
+
+`GET /ready` returns `200` once reads are answered and `503` before. Use it to
+decide whether to send a node traffic. `GET /` returns `200` as soon as the
+process is up; use that one to decide whether to restart it. A node that loses
+the leader later stays ready and answers from the data it has.
 
 With Raft enabled the append-only file is not used, and `db.fsync` does not
 apply: the Raft log and its snapshots, under `db.dir/raft`, hold the data.

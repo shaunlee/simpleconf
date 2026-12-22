@@ -88,23 +88,26 @@ type Manager struct {
 
 	layer *muxLayer   // the Raft port, shared with forwarded writes
 	fwd   forwardPool // connections to the leader's Raft port
+
+	ready    atomic.Bool   // see CheckReady
+	stop     chan struct{} // closed by Shutdown
+	stopOnce sync.Once
 }
 
 var (
-	defaultMu      sync.RWMutex
-	defaultManager = &Manager{}
+	defaultManager atomic.Pointer[Manager]
+	standalone     = &Manager{}
 )
 
 func SetDefault(m *Manager) {
-	defaultMu.Lock()
-	defaultManager = m
-	defaultMu.Unlock()
+	defaultManager.Store(m)
 }
 
 func getDefault() *Manager {
-	defaultMu.RLock()
-	defer defaultMu.RUnlock()
-	return defaultManager
+	if m := defaultManager.Load(); m != nil {
+		return m
+	}
+	return standalone
 }
 
 // AsNotLeader reports whether err is, or wraps, a *NotLeaderError.
@@ -118,6 +121,7 @@ func Start(cfg Config) (*Manager, error) {
 	m := &Manager{
 		enabled: cfg.Enabled,
 		forward: cfg.Forward,
+		stop:    make(chan struct{}),
 	}
 	if !cfg.Enabled {
 		return m, nil
@@ -171,8 +175,11 @@ func Start(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 
-	r, err := raft.NewRaft(raftCfg, &fsm{}, store, store, snapshots, transport)
+	machine := &fsm{}
+	observed := observe(transport, m.stop)
+	r, err := raft.NewRaft(raftCfg, machine, store, store, snapshots, observed)
 	if err != nil {
+		close(m.stop)
 		_ = transport.Close()
 		_ = store.Close()
 		return nil, err
@@ -191,6 +198,7 @@ func Start(cfg Config) (*Manager, error) {
 		}
 		if f := r.BootstrapCluster(raft.Configuration{Servers: servers}); f.Error() != nil && f.Error() != raft.ErrCantBootstrap {
 			_ = r.Shutdown().Error()
+			close(m.stop)
 			_ = store.Close()
 			return nil, f.Error()
 		}
@@ -225,6 +233,7 @@ func Start(cfg Config) (*Manager, error) {
 	m.raftToHTTP = raftToHTTP
 	m.layer = layer
 	layer.SetHandler(m.serveForward)
+	go m.awaitReady(r, machine, observed)
 	fsync := "always"
 	if lazySync {
 		fsync = "everysec"
@@ -238,6 +247,7 @@ func (m *Manager) Shutdown() {
 		return
 	}
 	_ = m.raft.Shutdown().Error() // also closes the transport and the Raft port
+	m.stopOnce.Do(func() { close(m.stop) })
 	m.fwd.close()
 	if err := m.store.Close(); err != nil {
 		log.Printf("raft wal: close: %v", err)
@@ -462,9 +472,12 @@ func normalizeHTTPAddr(addr string) string {
 	return "http://" + addr
 }
 
-type fsm struct{}
+type fsm struct {
+	applied atomic.Uint64 // index of the last entry in the document
+}
 
 func (f *fsm) Apply(logEntry *raft.Log) any {
+	defer f.applied.Store(logEntry.Index)
 	c, err := decodeCommand(logEntry.Data)
 	if err != nil {
 		return err

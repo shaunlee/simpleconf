@@ -36,14 +36,19 @@ func New(a *auth.Auth) *fiber.App {
 		})
 	})
 
-	app.Get("/db", protect(a, canRead, whole))
-	app.Get("/db/:key", protect(a, canRead, single))
+	// Whether reads are answered yet, for a load balancer or an orchestrator.
+	app.Get("/ready", whenReady(func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{"ready": true})
+	}))
+
+	app.Get("/db", protect(a, canRead, whenReady(whole)))
+	app.Get("/db/:key", protect(a, canRead, whenReady(single)))
 	app.Put("/db/:key", protect(a, canWrite, update))
 	app.Delete("/db/:key", protect(a, canWrite, forget))
 	app.Post("/clone/:from_key/:to_key", protect(a, canClone, clone))
 	app.Post("/vacuum", protect(a, canWrite, vacuum))
-	app.Get("/watch", protect(a, canRead, watch(done)))
-	app.Get("/watch/:key", protect(a, canRead, watch(done)))
+	app.Get("/watch", protect(a, canRead, whenReady(watch(done))))
+	app.Get("/watch/:key", protect(a, canRead, whenReady(watch(done))))
 
 	return app
 }
