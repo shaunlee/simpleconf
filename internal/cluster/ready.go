@@ -92,8 +92,10 @@ type observedTransport struct {
 	term, first uint64
 }
 
-func observe(t *raft.NetworkTransport, stop <-chan struct{}) *observedTransport {
-	o := &observedTransport{NetworkTransport: t, rpcs: make(chan raft.RPC)}
+// observe wraps t. term is the last one this node knows of, so that a leader
+// deposed before then is not believed.
+func observe(t *raft.NetworkTransport, term uint64, stop <-chan struct{}) *observedTransport {
+	o := &observedTransport{NetworkTransport: t, rpcs: make(chan raft.RPC), term: term}
 	go func() {
 		for {
 			select {

@@ -75,3 +75,19 @@ func benchApplyParallel(b *testing.B, fsync string) {
 		}
 	})
 }
+
+// One writer waits for a follower each time, so this includes the RPCs.
+func BenchmarkRaftApplyThreeNodes(b *testing.B) {
+	log.SetOutput(io.Discard)
+	b.Cleanup(func() { log.SetOutput(os.Stderr) })
+	db.DisableAOF()
+	db.Init(b.TempDir())
+	b.Cleanup(func() { db.Close() })
+	leader, _ := leaderAndFollower(b, startCluster(b, 3))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := leader.ApplySet("k"+strconv.Itoa(i%1024), "v"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

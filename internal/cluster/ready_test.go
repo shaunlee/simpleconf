@@ -44,6 +44,43 @@ func TestNotReadyUntilLogIsApplied(t *testing.T) {
 	}
 }
 
+// A follower learns from the leader's entries how far it is behind.
+func TestFollowerReadyOnceCaughtUp(t *testing.T) {
+	useDB(t)
+	ms, cfgs := startClusterConfigs(t, 3, nil, nil)
+	leader, follower := leaderAndFollower(t, ms)
+	write := func(n int) {
+		t.Helper()
+		for i := range n {
+			if err := leader.ApplySet("k", i); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write(20)
+	cfg := cfgs[follower.nodeID]
+	follower.Shutdown()
+	write(200)
+	want := leader.raft.CommitIndex()
+
+	m, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Shutdown()
+	if m.ready.Load() {
+		t.Fatal("ready right after the start")
+	}
+	for deadline := time.Now().Add(20 * time.Second); !m.ready.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("never became ready")
+		}
+	}
+	if got := m.raft.AppliedIndex(); got < want {
+		t.Fatalf("ready at index %d, but %d was committed before the start", got, want)
+	}
+}
+
 func TestReadyWithoutRaft(t *testing.T) {
 	useDefault(t, &Manager{})
 	if err := CheckReady(); err != nil {
@@ -55,27 +92,30 @@ func TestNoteCommitted(t *testing.T) {
 	type req = raft.AppendEntriesRequest
 	log := func(index, term uint64) *raft.Log { return &raft.Log{Index: index, Term: term} }
 	cases := map[string]struct {
-		reqs []*req
-		want uint64
+		saved uint64 // the term this node had saved
+		reqs  []*req
+		want  uint64
 	}{
 		"new leader does not know what is committed": {
-			[]*req{{Term: 3, PrevLogEntry: 9, PrevLogTerm: 2, Entries: []*raft.Log{log(10, 3)}, LeaderCommitIndex: 4}}, 0},
+			0, []*req{{Term: 3, PrevLogEntry: 9, PrevLogTerm: 2, Entries: []*raft.Log{log(10, 3)}, LeaderCommitIndex: 4}}, 0},
 		"its own entry is committed": {
-			[]*req{{Term: 3, PrevLogEntry: 9, PrevLogTerm: 2, Entries: []*raft.Log{log(10, 3)}, LeaderCommitIndex: 4},
+			0, []*req{{Term: 3, PrevLogEntry: 9, PrevLogTerm: 2, Entries: []*raft.Log{log(10, 3)}, LeaderCommitIndex: 4},
 				{Term: 3, PrevLogEntry: 10, PrevLogTerm: 3, LeaderCommitIndex: 10}}, 10},
 		"this node is far behind a busy leader": {
-			[]*req{{Term: 3, PrevLogEntry: 50, PrevLogTerm: 3, Entries: []*raft.Log{log(51, 3)}, LeaderCommitIndex: 900}}, 900},
+			0, []*req{{Term: 3, PrevLogEntry: 50, PrevLogTerm: 3, Entries: []*raft.Log{log(51, 3)}, LeaderCommitIndex: 900}}, 900},
 		"entries of an earlier term say nothing yet": {
-			[]*req{{Term: 3, PrevLogEntry: 5, PrevLogTerm: 1, Entries: []*raft.Log{log(6, 2)}, LeaderCommitIndex: 900}}, 0},
+			0, []*req{{Term: 3, PrevLogEntry: 5, PrevLogTerm: 1, Entries: []*raft.Log{log(6, 2)}, LeaderCommitIndex: 900}}, 0},
 		"a later term starts over": {
-			[]*req{{Term: 3, PrevLogEntry: 10, PrevLogTerm: 3, LeaderCommitIndex: 4},
+			0, []*req{{Term: 3, PrevLogEntry: 10, PrevLogTerm: 3, LeaderCommitIndex: 4},
 				{Term: 4, PrevLogEntry: 12, PrevLogTerm: 3, LeaderCommitIndex: 11}}, 0},
 		"an old leader is ignored": {
-			[]*req{{Term: 4, PrevLogEntry: 12, PrevLogTerm: 3, LeaderCommitIndex: 11},
+			0, []*req{{Term: 4, PrevLogEntry: 12, PrevLogTerm: 3, LeaderCommitIndex: 11},
 				{Term: 3, PrevLogEntry: 10, PrevLogTerm: 3, LeaderCommitIndex: 10}}, 0},
+		"a leader deposed while this node was down is ignored": {
+			4, []*req{{Term: 3, PrevLogEntry: 10, PrevLogTerm: 3, LeaderCommitIndex: 10}}, 0},
 	}
 	for name, c := range cases {
-		o := &observedTransport{}
+		o := &observedTransport{term: c.saved}
 		for _, r := range c.reqs {
 			o.note(r)
 		}

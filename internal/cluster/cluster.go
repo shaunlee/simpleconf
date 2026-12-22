@@ -176,7 +176,8 @@ func Start(cfg Config) (*Manager, error) {
 	}
 
 	machine := &fsm{}
-	observed := observe(transport, m.stop)
+	term, _ := store.GetUint64([]byte("CurrentTerm")) // as Raft saves it; 0 on the first start
+	observed := observe(transport, term, m.stop)
 	r, err := raft.NewRaft(raftCfg, machine, store, store, snapshots, observed)
 	if err != nil {
 		close(m.stop)
