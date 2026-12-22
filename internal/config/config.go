@@ -3,11 +3,19 @@
 package config
 
 import (
+	"crypto/tls"
+	"fmt"
 	"log"
+	"os"
+	"slices"
 	"strings"
 
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/shaunlee/simpleconf/internal/auth"
 	"github.com/shaunlee/simpleconf/internal/cluster"
+	"github.com/shaunlee/simpleconf/internal/tlsconf"
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
@@ -16,6 +24,13 @@ type Config struct {
 	DBDir     string
 	Fsync     string
 	Backups   int
+
+	Auth *auth.Auth // nil when authentication is off
+
+	// Nil when the ports use plain TCP. TLS is for the client ports, HTTP
+	// and TCP; the others are for the Raft and peers ports.
+	TLS                          *tls.Config
+	NodeTLSServer, NodeTLSClient *tls.Config
 
 	Raft cluster.Config
 
@@ -60,7 +75,109 @@ func Load() (*Config, error) {
 		PeerAddrs:  v.GetStringSlice("peers.addresses"),
 		PeerListen: first(v.GetString("peers.listen"), v.GetString("peers_listen")),
 	}
+	if err := loadSecurity(v, c); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// loadSecurity reads auth, tls and node_tls. A section that is present but
+// incomplete or misspelt is an error: ignoring it would leave the server open
+// while its config says otherwise.
+func loadSecurity(v *viper.Viper, c *Config) error {
+	present, err := topLevelKeys(v.ConfigFileUsed())
+	if err != nil {
+		return err
+	}
+	hasAuth, err := section(v, present, "auth", "token", "tokens")
+	if err != nil {
+		return err
+	}
+	full := first(v.GetString("auth_token"), v.GetString("auth.token"))
+	if hasAuth || full != "" {
+		var tokens []auth.Token
+		strict := func(dc *mapstructure.DecoderConfig) { dc.ErrorUnused = true }
+		if err := v.UnmarshalKey("auth.tokens", &tokens, strict); err != nil {
+			return fmt.Errorf("auth.tokens: %w", err)
+		}
+		if c.Auth, err = auth.New(full, tokens); err != nil {
+			return err
+		}
+	}
+
+	hasTLS, err := section(v, present, "tls", "cert", "key")
+	if err != nil {
+		return err
+	}
+	if hasTLS {
+		if err := required(v, "tls.cert", "tls.key"); err != nil {
+			return err
+		}
+		if c.TLS, err = tlsconf.Client(v.GetString("tls.cert"), v.GetString("tls.key")); err != nil {
+			return fmt.Errorf("tls: %w", err)
+		}
+	}
+
+	hasNode, err := section(v, present, "node_tls", "cert", "key", "ca")
+	if err != nil {
+		return err
+	}
+	if hasNode {
+		if err := required(v, "node_tls.cert", "node_tls.key", "node_tls.ca"); err != nil {
+			return err
+		}
+		c.NodeTLSServer, c.NodeTLSClient, err = tlsconf.Node(
+			v.GetString("node_tls.cert"), v.GetString("node_tls.key"), v.GetString("node_tls.ca"))
+		if err != nil {
+			return fmt.Errorf("node_tls: %w", err)
+		}
+		c.Raft.NodeTLSServer, c.Raft.NodeTLSClient = c.NodeTLSServer, c.NodeTLSClient
+	}
+	return nil
+}
+
+// topLevelKeys returns the sections of the config file, in lower case. viper
+// leaves out one that is empty, which must not pass for one that is absent.
+func topLevelKeys(file string) (map[string]bool, error) {
+	keys := map[string]bool{}
+	if file == "" {
+		return keys, nil
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	for k := range doc {
+		keys[strings.ToLower(k)] = true
+	}
+	return keys, nil
+}
+
+// section reports whether the file has the section name, and fails if it has
+// a key other than those known.
+func section(v *viper.Viper, present map[string]bool, name string, known ...string) (bool, error) {
+	if !present[name] {
+		return false, nil
+	}
+	for k := range v.GetStringMap(name) {
+		if !slices.Contains(known, k) {
+			return false, fmt.Errorf("%s: unknown key %q", name, k)
+		}
+	}
+	return true, nil
+}
+
+func required(v *viper.Viper, keys ...string) error {
+	for _, k := range keys {
+		if v.GetString(k) == "" {
+			return fmt.Errorf("%s is required", k)
+		}
+	}
+	return nil
 }
 
 func first(vals ...string) string {

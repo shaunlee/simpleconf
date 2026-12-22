@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"github.com/goccy/go-json"
@@ -37,6 +38,9 @@ type Config struct {
 	// Fsync is when Raft log entries are fsynced: "always" (the default,
 	// also for "") or "everysec". Term and vote are fsynced either way.
 	Fsync string
+	// NodeTLSServer and NodeTLSClient secure the Raft port, for accepting
+	// and opening connections. Both are nil for plain TCP.
+	NodeTLSServer, NodeTLSClient *tls.Config
 }
 
 // parseFsync reports whether log entries may be fsynced lazily.
@@ -149,7 +153,7 @@ func Start(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	layer, err := newMuxLayer(cfg.RaftAddr, addr)
+	layer, err := newMuxLayer(cfg.RaftAddr, addr, cfg.NodeTLSServer, cfg.NodeTLSClient)
 	if err != nil {
 		return nil, err
 	}

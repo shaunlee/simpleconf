@@ -3,17 +3,32 @@ package tcpapi
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"fmt"
-	"github.com/shaunlee/simpleconf/internal/cluster"
-	"github.com/shaunlee/simpleconf/internal/db"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/shaunlee/simpleconf/internal/auth"
+	"github.com/shaunlee/simpleconf/internal/cluster"
+	"github.com/shaunlee/simpleconf/internal/db"
 )
 
+// authTimeout is how long a client has to finish the TLS handshake and
+// authenticate. Tests shorten it.
+var authTimeout = 10 * time.Second
+
 type Server struct {
+	// Set before Listen. A nil Auth allows everything; a nil TLS means
+	// plain TCP.
+	Auth *auth.Auth
+	TLS  *tls.Config
+
+	done     chan struct{} // closed by Shutdown, to end watches
+	stop     sync.Once
 	wg       sync.WaitGroup
 	exit     atomic.Bool
 	mu       sync.Mutex
@@ -21,7 +36,7 @@ type Server struct {
 }
 
 func New() *Server {
-	return &Server{}
+	return &Server{done: make(chan struct{})}
 }
 
 func (p *Server) Listen(addr string) error {
@@ -59,7 +74,11 @@ func (p *Server) Listen(addr string) error {
 		_ = conn.SetKeepAlive(true)
 		_ = conn.SetKeepAlivePeriod(10 * time.Second)
 		p.wg.Add(1)
-		go p.handle(conn)
+		if p.TLS != nil {
+			go p.handle(tls.Server(conn, p.TLS))
+		} else {
+			go p.handle(conn)
+		}
 	}
 	p.wg.Wait()
 	return nil
@@ -67,6 +86,7 @@ func (p *Server) Listen(addr string) error {
 
 func (p *Server) Shutdown() {
 	p.exit.Store(true)
+	p.stop.Do(func() { close(p.done) })
 	p.mu.Lock()
 	if p.listener != nil {
 		p.listener.Close()
@@ -79,6 +99,16 @@ func (p *Server) handle(conn net.Conn) {
 	defer conn.Close()
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
+	if !p.handshake(conn) {
+		return
+	}
+	grant := auth.Full
+	if p.Auth != nil {
+		if grant = p.authenticate(conn, reader, writer); grant == nil {
+			writer.Flush()
+			return
+		}
+	}
 	for !p.exit.Load() {
 		l, err := readlineFlush(reader, writer)
 		if err != nil {
@@ -89,20 +119,28 @@ func (p *Server) handle(conn net.Conn) {
 		}
 		switch l[0] {
 		case '=':
-			err = writeBulk(writer, db.Get(string(l[1:])))
+			if key := string(l[1:]); !grant.CanRead(key) {
+				err = writeDenied(writer)
+			} else {
+				err = writeBulk(writer, db.Get(key))
+			}
 		case '+':
 			if len(l) == 1 {
 				err = writelines(writer, "-ERR the key path is required\n")
 			} else if nl, rerr := readlineFlush(reader, writer); rerr != nil {
 				err = rerr
+			} else if key := string(l[1:]); !grant.CanWrite(key) {
+				err = writeDenied(writer)
 			} else {
-				err = writeResult(writer, cluster.ApplySetRaw(string(l[1:]), nl))
+				err = writeResult(writer, cluster.ApplySetRaw(key, nl))
 			}
 		case '-':
 			if len(l) == 1 {
 				err = writelines(writer, "-ERR the key path is required\n")
+			} else if key := string(l[1:]); !grant.CanWrite(key) {
+				err = writeDenied(writer)
 			} else {
-				err = writeResult(writer, cluster.ApplyDelete(string(l[1:])))
+				err = writeResult(writer, cluster.ApplyDelete(key))
 			}
 		case '<':
 			if len(l) == 1 {
@@ -111,11 +149,44 @@ func (p *Server) handle(conn net.Conn) {
 				err = rerr
 			} else if len(nl) <= 1 || nl[0] != '>' {
 				err = writelines(writer, "-ERR the target key path is required\n")
+			} else if from, to := string(l[1:]), string(nl[1:]); !grant.CanClone(from, to) {
+				err = writeDenied(writer)
 			} else {
-				err = writeResult(writer, cluster.ApplyClone(string(l[1:]), string(nl[1:])))
+				err = writeResult(writer, cluster.ApplyClone(from, to))
 			}
 		case '*':
-			err = writeResult(writer, cluster.ApplyVacuum())
+			if !grant.CanWrite("") {
+				err = writeDenied(writer)
+			} else {
+				err = writeResult(writer, cluster.ApplyVacuum())
+			}
+		case '~':
+			key := string(l[1:])
+			if !grant.CanRead(key) {
+				err = writeDenied(writer)
+				break
+			}
+			w, werr := db.Watch(key)
+			if werr != nil {
+				err = writeResult(writer, werr)
+				break
+			}
+			p.watch(conn, reader, writer, w)
+			return
+		case 'a', 'A':
+			token, ok := authCommand(l)
+			if !ok {
+				err = writelines(writer, "-ERR unknown command\n")
+			} else if p.Auth == nil {
+				err = writelines(writer, "-ERR authentication is not enabled\n")
+			} else if g := p.Auth.Lookup(token); g == nil {
+				writer.WriteString("-ERR invalid token\n")
+				writer.Flush()
+				return
+			} else {
+				grant = g
+				err = writelines(writer, "+OK\n")
+			}
 		case 'p', 'P':
 			if bytes.EqualFold(l, []byte("PING")) {
 				err = writelines(writer, "+PONG\n")
@@ -130,6 +201,102 @@ func (p *Server) handle(conn net.Conn) {
 		}
 	}
 	writer.Flush()
+}
+
+// handshake completes TLS, if conn speaks it, within authTimeout.
+func (p *Server) handshake(conn net.Conn) bool {
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return true
+	}
+	_ = conn.SetDeadline(time.Now().Add(authTimeout))
+	if tc.Handshake() != nil {
+		return false
+	}
+	return conn.SetDeadline(time.Time{}) == nil
+}
+
+// authenticate reads commands until AUTH succeeds, and returns nil if the
+// connection should be closed: after anything but AUTH and PING, a wrong
+// token, a line too long to be either, or authTimeout.
+func (p *Server) authenticate(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer) *auth.Grant {
+	_ = conn.SetReadDeadline(time.Now().Add(authTimeout))
+	for !p.exit.Load() {
+		if !hasBufferedLine(reader) && writer.Flush() != nil {
+			return nil
+		}
+		// ReadSlice fails once the buffer is full, so a client that has not
+		// authenticated cannot make the server hold more than that.
+		line, err := reader.ReadSlice('\n')
+		if err != nil {
+			return nil
+		}
+		l := bytes.TrimSpace(line)
+		if len(l) == 0 {
+			continue
+		}
+		if bytes.EqualFold(l, []byte("PING")) {
+			writer.WriteString("+PONG\n")
+			continue
+		}
+		token, ok := authCommand(l)
+		if !ok {
+			writer.WriteString("-ERR authentication required\n")
+			return nil
+		}
+		g := p.Auth.Lookup(token)
+		if g == nil {
+			writer.WriteString("-ERR invalid token\n")
+			return nil
+		}
+		if writelines(writer, "+OK\n") != nil || conn.SetReadDeadline(time.Time{}) != nil {
+			return nil
+		}
+		return g
+	}
+	return nil
+}
+
+// authCommand returns the token of an "AUTH <token>" line.
+func authCommand(l []byte) (token string, ok bool) {
+	name, arg, _ := strings.Cut(string(l), " ")
+	return strings.TrimSpace(arg), strings.EqualFold(name, "AUTH")
+}
+
+// watchWriteTimeout bounds one write to a watching client, so that one that
+// stopped reading does not hold its connection for ever.
+const watchWriteTimeout = 10 * time.Second
+
+// watch sends the value at once and again after each change. It has the
+// connection to itself until the client closes it or sends anything more.
+func (p *Server) watch(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, w *db.Watcher) {
+	defer w.Close()
+	gone := make(chan struct{})
+	go func() {
+		_, _ = reader.ReadByte()
+		close(gone)
+	}()
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-gone:
+			return
+		case <-w.C:
+		}
+		val, changed := w.Value()
+		if !changed {
+			continue
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(watchWriteTimeout))
+		if writeBulk(writer, val) != nil || writer.Flush() != nil {
+			return
+		}
+	}
+}
+
+func writeDenied(writer *bufio.Writer) error {
+	return writelines(writer, "-ERR permission denied\n")
 }
 
 // writeResult replies to a write command: +OK on success, the leader's

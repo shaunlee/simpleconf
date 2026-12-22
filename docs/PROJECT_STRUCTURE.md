@@ -4,6 +4,8 @@
 - `cmd/simpleconf-bench`: TCP load generator.
 - `internal/config`: loads `configs/config.yml` and environment overrides.
 - `internal/db`: in-memory document tree and append-only file.
+- `internal/auth`: tokens and the key paths they may read and write.
+- `internal/tlsconf`: TLS settings for clients and between nodes.
 - `internal/cluster`: Raft coordination; every write goes through `cluster.Apply*`.
 - `internal/httpapi`: HTTP API (Fiber).
 - `internal/tcpapi`: line-based TCP protocol.

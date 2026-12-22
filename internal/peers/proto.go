@@ -292,7 +292,7 @@ func tcpAddr(addr string) string {
 
 func dialPeer(addr string) (*peerConn, error) {
 	host := tcpAddr(addr)
-	c, err := net.DialTimeout("tcp", host, helloTimeout)
+	c, err := wire.Dial(host, helloTimeout, tlsClient.Load())
 	if err != nil {
 		return nil, err
 	}

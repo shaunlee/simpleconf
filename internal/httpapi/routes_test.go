@@ -9,7 +9,7 @@ import (
 )
 
 func TestRoutes(t *testing.T) {
-	app := New()
+	app := New(nil)
 
 	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
 	if err != nil {
@@ -70,7 +70,7 @@ func TestRoutes(t *testing.T) {
 }
 
 func TestUpdateInvalidJSON(t *testing.T) {
-	app := New()
+	app := New(nil)
 	resp, err := app.Test(httptest.NewRequest(http.MethodPut, "/db/bad", strings.NewReader("{")))
 	if err != nil {
 		t.Fatalf("PUT /db/bad failed: %v", err)

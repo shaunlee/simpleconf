@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -33,9 +34,10 @@ const maxForwardFrame = 64 << 20
 type muxLayer struct {
 	*wire.Mux
 	advertise net.Addr
+	tls       *tls.Config // for connections to other nodes; nil for plain TCP
 }
 
-func newMuxLayer(bind string, advertise *net.TCPAddr) (*muxLayer, error) {
+func newMuxLayer(bind string, advertise *net.TCPAddr, server, client *tls.Config) (*muxLayer, error) {
 	if advertise.IP == nil || advertise.IP.IsUnspecified() {
 		return nil, errors.New("local bind address is not advertisable")
 	}
@@ -43,14 +45,19 @@ func newMuxLayer(bind string, advertise *net.TCPAddr) (*muxLayer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if server != nil {
+		// Under the Mux, so that the byte it splits by is the first one
+		// inside TLS and both kinds of connection are covered.
+		ln = tls.NewListener(ln, server)
+	}
 	mux := wire.NewMux(ln, func(first byte) bool { return first == forwardByte })
-	return &muxLayer{Mux: mux, advertise: advertise}, nil
+	return &muxLayer{Mux: mux, advertise: advertise, tls: client}, nil
 }
 
 func (l *muxLayer) Addr() net.Addr { return l.advertise }
 
 func (l *muxLayer) Dial(addr raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
-	return net.DialTimeout("tcp", string(addr), timeout)
+	return wire.Dial(string(addr), timeout, l.tls)
 }
 
 // A frame is a uvarint length followed by that many bytes. A request is one
@@ -161,8 +168,8 @@ func (p *forwardPool) close() {
 	p.idle = nil
 }
 
-func dialForward(addr string) (*forwardConn, error) {
-	c, err := net.DialTimeout("tcp", addr, applyTimeout)
+func dialForward(addr string, tlsConf *tls.Config) (*forwardConn, error) {
+	c, err := wire.Dial(addr, applyTimeout, tlsConf)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +192,7 @@ func (m *Manager) forwardTCP(addr string, req []byte) error {
 		}
 		_ = fc.c.Close()
 	}
-	fc, err := dialForward(addr)
+	fc, err := dialForward(addr, m.layer.tls)
 	if err != nil {
 		return err
 	}

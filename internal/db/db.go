@@ -326,6 +326,7 @@ func setNode(k string, val any) error {
 	}
 	configRoot = n.(*treeObj)
 	configStale = true
+	notifyWatchers(k)
 	return nil
 }
 
@@ -416,6 +417,7 @@ func delonly(k string) {
 	defer configMu.Unlock()
 	configRoot = treeDelPath(configRoot, k).(*treeObj)
 	configStale = true
+	notifyWatchers(k)
 }
 
 func Del(k string) error {
@@ -493,6 +495,7 @@ func Replace(raw string) error {
 	configRoot = root
 	configSnapshot = raw
 	configStale = false
+	notifyAllWatchers()
 	configMu.Unlock()
 	return nil
 }

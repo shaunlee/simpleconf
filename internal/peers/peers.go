@@ -1,17 +1,30 @@
 package peers
 
 import (
+	"crypto/tls"
 	"errors"
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
 	peers   []string
 	peersMu sync.RWMutex
+
+	// Nil for plain TCP. Workers read tlsClient whenever they dial.
+	tlsServer *tls.Config
+	tlsClient atomic.Pointer[tls.Config]
 )
+
+// SetTLS secures the connections between peers, those accepted and those
+// opened. It must be called before Listen, Restore and Configure.
+func SetTLS(server, client *tls.Config) {
+	tlsServer = server
+	tlsClient.Store(client)
+}
 
 // Listen serves the peers protocol on the peers port.
 func Listen(addr string, peerAddrs []string) {
@@ -20,6 +33,9 @@ func Listen(addr string, peerAddrs []string) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Panic(err)
+	}
+	if tlsServer != nil {
+		ln = tls.NewListener(ln, tlsServer)
 	}
 	if err := serve(ln); err != nil {
 		log.Panic(err)

@@ -4,19 +4,21 @@
 
 It is written in Go, MIT licensed, and ships as one binary or the `shonhen/simpleconf` Docker image (linux/amd64, linux/arm64). It is meant for the small, shared settings a handful of services read often and change occasionally: feature flags, endpoints, limits.
 
-Use etcd or Consul instead if you need watches on keys, per-key access control, TLS, or data that does not comfortably fit in memory. simpleconf has none of those, and no authentication: keep its ports on a private network or put a proxy in front.
+Clients can watch a key for changes over HTTP (server-sent events) or TCP. Tokens limited to parts of the document, TLS for clients and mutual TLS between nodes are available from v0.9.0 and off by default: without them, keep the ports on a private network.
+
+Use etcd or Consul instead if you need transactions, leases, tokens that change without a restart, or data that does not comfortably fit in memory.
 
 Quick start:
 
 ```bash
-docker run -p 23456:23456 -v simpleconf-data:/data shonhen/simpleconf
+docker run -p 127.0.0.1:23456:23456 -v simpleconf-data:/data shonhen/simpleconf
 curl -X PUT localhost:23456/db/product.name -d '"Demo"'
 curl localhost:23456/db/product          # {"name":"Demo"}
 ```
 
 ## Docs
 
-- [README](https://raw.githubusercontent.com/shaunlee/simpleconf/main/README.md): quick start, key paths and gjson queries, HTTP API, TCP protocol, configuration, durability and fsync modes, Raft cluster, peers mode
+- [README](https://raw.githubusercontent.com/shaunlee/simpleconf/main/README.md): quick start, key paths and gjson queries, HTTP API, TCP protocol, watches, configuration, security (tokens and TLS), durability and fsync modes, Raft cluster, peers mode
 - [Architecture](https://raw.githubusercontent.com/shaunlee/simpleconf/main/docs/ARCHITECTURE.md): read and write paths, Raft and peers modes, node-to-node protocols
 - [Benchmarks](https://raw.githubusercontent.com/shaunlee/simpleconf/main/docs/benchmarks.md): setup, caveats and full tables, including comparisons with etcd, Consul and Valkey
 

@@ -266,7 +266,7 @@
       </div>
       <button class="copy copy-solid" type="button" data-copy-active aria-label="Copy the commands"><svg><use href="#copy"/></svg></button>
       <div class="pane" role="tabpanel" id="pane-docker" aria-labelledby="tab-docker">
-<pre><code data-cmd>$ docker run -p 23456:23456 -v simpleconf-data:/data shonhen/simpleconf</code></pre>
+<pre><code data-cmd>$ docker run -p 127.0.0.1:23456:23456 -v simpleconf-data:/data shonhen/simpleconf</code></pre>
       </div>
       <div class="pane" role="tabpanel" id="pane-go" aria-labelledby="tab-go" hidden>
 <pre><code data-cmd>$ go install github.com/shaunlee/simpleconf/cmd/simpleconf@latest
@@ -291,8 +291,8 @@ $6
         <h3>When something else fits better</h3>
         <p>Use etcd or Consul if you need:</p>
         <ul class="dots">
-          <li>Watches on keys</li>
-          <li>Per-key access control or TLS</li>
+          <li>Transactions or leases</li>
+          <li>Tokens that change without a restart</li>
           <li>Data that does not comfortably fit in memory</li>
         </ul>
       </div>

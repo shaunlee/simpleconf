@@ -5,6 +5,9 @@
 - Read requests (`GET /db*`, TCP `=`) are served from local in-memory state.
 - Write requests (`PUT/DELETE/clone/vacuum`, TCP `+/-/</*`) go through `cluster.Apply*`.
 
+- Tokens are checked in `internal/httpapi` and `internal/tcpapi`, before either of the above. `internal/auth` matches a key path against a token's rules.
+- Watches (`GET /watch*`, TCP `~`) are woken by `internal/db` after each change to the document, so they see client writes, applied Raft log entries, peer writes and restored snapshots alike. A woken watcher reads the current value and sends it if it differs from the last one it sent.
+
 ## Cluster mode
 
 - When `raft.enabled=true`, nodes form a Raft cluster.
@@ -15,6 +18,10 @@
 
 - When `raft.enabled=false`, the service can use legacy `peers` sync behavior. Queued writes go to each peer in batches over the peers protocol (`internal/peers/proto.go`), on the peers port. A connection opens with `SCP1\r\n`; one that opens with anything else is closed.
 - `internal/wire` holds what both node-to-node protocols share: length-prefixed frames and the listener that splits the Raft port by first byte.
+
+## TLS
+
+- `internal/tlsconf` builds the settings for the client ports (`tls`) and for the Raft and peers ports (`node_tls`, where both sides present a certificate). On the Raft port TLS is below the split by first byte, so it covers Raft's connections and forwarded writes.
 
 ## Durability
 

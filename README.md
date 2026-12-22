@@ -11,9 +11,13 @@ or a line-based TCP protocol. Writes go to an append-only file. Several nodes
 can run as a Raft cluster.
 
 It is meant for the small, shared settings a handful of services read often
-and change occasionally: feature flags, endpoints, limits. If you need
-watches, per-key access control, TLS, or data that does not comfortably fit
-in memory, use etcd or Consul instead; simpleconf has none of those.
+and change occasionally: feature flags, endpoints, limits. Clients can watch a
+key for changes, and tokens can be limited to parts of the document. If you
+need transactions, leases, tokens that change without a restart, or data that
+does not comfortably fit in memory, use etcd or Consul instead.
+
+Authentication and TLS are off until you configure them; see
+[Security](#security) before opening a port to a network you do not trust.
 
 ## Quick start
 
@@ -35,10 +39,10 @@ curl localhost:23456/db                  # the whole document
 With Docker, data lives in the `/data` volume:
 
 ```bash
-docker run -p 23456:23456 -v simpleconf-data:/data shonhen/simpleconf
+docker run -p 127.0.0.1:23456:23456 -v simpleconf-data:/data shonhen/simpleconf
 ```
 
-`make docker` builds the same image from a checkout.
+That publishes the port on this machine only. `make docker` builds the same image from a checkout.
 
 ## Performance
 
@@ -118,11 +122,15 @@ A value is stored as the JSON text the client sent, so an integer such as
 | `DELETE /db/:key` | delete a key path | `202 {"ok":true}` |
 | `POST /clone/:from/:to` | copy one key path to another | `202 {"ok":true}` |
 | `POST /vacuum` | rewrite the append-only file as one snapshot | `202 {"ok":true}` |
+| `GET /watch` | stream the whole document, now and after each change | `200` |
+| `GET /watch/:key` | stream the value at a key path; see [Watching](#watching) | `200` |
 
 Writes can fail with `422` for a body that is not valid JSON, `400` for a path
 that cannot be written (such as a non-numeric index into an array), `503`
 while the append-only file cannot be written (see [Durability](#durability)),
 and, in a Raft cluster, `409` from a follower that does not forward writes.
+With [authentication](#security) on, any request but `GET /` can fail with
+`401` for a missing or unknown token and `403` for one that does not allow it.
 Each error body is `{"error":"..."}`.
 
 ## TCP protocol
@@ -138,6 +146,8 @@ second line.
 | delete | `-key.path` | `+OK` |
 | clone | `<from.path`, then `>to.path` on the next line | `+OK` |
 | vacuum | `*` | `+OK` |
+| watch | `~key.path`, or `~` for the whole document | the reply to a get, now and after each change |
+| authenticate | `AUTH <token>` | `+OK` |
 | ping | `PING` | `+PONG` |
 
 A failed command replies `-ERR <message>`, and a follower that does not forward
@@ -156,6 +166,40 @@ Replies are flushed only when the server has no further command buffered, so a
 client that sends several commands before reading gets their replies in fewer
 writes.
 
+## Watching
+
+A watch sends the current value as soon as it opens, and the new one after
+every change, whichever client or node made it. Over HTTP it is a stream of
+[server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+
+```bash
+curl -N localhost:23456/watch/product
+```
+
+```text
+data: {"name":"Demo"}
+
+data: {"name":"Demo 2"}
+
+event: missing
+data:
+
+```
+
+The last event, of type `missing`, says that the key has no value. A line
+holding only `:` is sent every 15 seconds to keep the connection alive.
+
+Over TCP, `~product` replies as `=product` would and again after each change.
+The connection then serves that watch alone; the server closes it when the
+client sends anything more or closes its sending side.
+
+A watch reports states rather than writes. When a key is written several times
+in quick succession the values in between may be skipped, but the last one
+always arrives. A client that lost its connection opens the watch again and
+gets the current value, so it has nothing to resume from. A write that leaves
+the value as it was sends nothing. Only plain key paths can be watched, not
+queries. On a Raft follower the value is the one that follower has applied.
+
 ## Configuration
 
 The server reads `configs/config.yml` from its working directory. The file is
@@ -171,8 +215,8 @@ tcp:
   listen: :23466      # TCP; off when unset
 ```
 
-The environment variables `LISTEN`, `TCP_LISTEN` and `DB_DIR` override the
-matching settings. `PEERS_LISTEN` is used only when the file sets no
+The environment variables `LISTEN`, `TCP_LISTEN`, `DB_DIR` and `AUTH_TOKEN`
+override the matching settings. `PEERS_LISTEN` is used only when the file sets no
 `peers.listen`.
 
 | Key | Meaning |
@@ -182,11 +226,9 @@ matching settings. `PEERS_LISTEN` is used only when the file sets no
 | `db.backups` | how many previous append-only files a vacuum keeps; `-1` keeps all |
 | `listen` | HTTP listen address |
 | `tcp.listen` | TCP listen address |
+| `auth.*`, `tls.*`, `node_tls.*` | see [Security](#security) |
 | `raft.*` | see [Raft cluster](#raft-cluster) |
 | `peers.*` | see [Peers mode](#peers-mode) |
-
-There is no authentication and no TLS. Keep the ports on a private network, or
-put a proxy in front.
 
 ### Durability
 
@@ -242,6 +284,87 @@ snapshot is written to a temporary file and renamed into place, and the
 previous file is kept alongside it with a timestamp suffix. `db.backups` sets
 how many of these are kept, 3 by default: the oldest go first, `0` keeps none
 and `-1` keeps them all.
+
+## Security
+
+By default anyone who can reach a port can read and change the document, over
+plain TCP. Three settings change that; each works without the others.
+
+```yaml
+auth:
+  token: change-me-admin          # may do everything; also AUTH_TOKEN
+  tokens:
+    - name: web                   # only used in error messages
+      token: change-me-web
+      read: [product, limits]
+      write: [product.flags]
+tls:                              # HTTP and TCP
+  cert: /etc/simpleconf/cert.pem
+  key: /etc/simpleconf/key.pem
+node_tls:                         # the Raft and peers ports
+  cert: /etc/simpleconf/node.pem
+  key: /etc/simpleconf/node-key.pem
+  ca: /etc/simpleconf/ca.pem
+```
+
+A section that is empty, incomplete or has a key simpleconf does not know
+stops the server from starting.
+
+### Tokens
+
+HTTP clients send `Authorization: Bearer <token>`. TCP clients send
+`AUTH <token>` first; until then the server answers only `PING`, and closes
+the connection after any other command or after 10 seconds.
+
+```bash
+curl -H 'Authorization: Bearer change-me-web' localhost:23456/db/product
+```
+
+- `read` and `write` list key paths. Each covers itself and everything below
+  it: `product` covers `product.name` but not `products`. A dot inside a key is
+  escaped as in any key path, and `"*"` covers the whole document. `write`
+  also allows reading.
+- Everything not listed is refused. There are no rules that take a permission
+  away.
+- Reading or watching the whole document needs `read: ["*"]`; a vacuum needs
+  `write: ["*"]`. A clone needs to read its source and write its target.
+- A [query](#key-paths) is allowed if the plain keys it starts with are:
+  `product.*.id` needs `product`, and `*.id` needs `"*"`.
+- `GET /` needs no token, so that health checks can use it.
+
+Tokens are stored as written in `configs/config.yml`; make the file readable
+by the server alone. They are read at startup, so changing one takes a
+restart. In a cluster each node checks its own clients, so give every node the
+same `auth` section.
+
+### TLS
+
+`tls` applies to the HTTP and TCP ports alike, which then refuse plain
+connections. The certificate files are read again when they change, so
+renewing them does not take a restart. Without `tls`, tokens cross the network
+in the clear. In a Raft cluster, write `raft.http_addr` and the HTTP addresses
+in `raft.peers` with `https://`.
+
+### Between nodes
+
+Tokens do not protect the Raft and peers ports: whoever can reach one can read
+and write the whole document. Keep these ports on a private network, or set
+`node_tls`, with which nodes only talk to nodes that hold a certificate signed
+by `ca`. Host names in the certificates are not checked, so use a CA that signs
+nothing else. All nodes must have it or none, so turning it on means stopping
+the whole cluster. The node certificates are read again when they change; `ca`
+is not.
+
+To make a CA and a certificate for `node1`:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout ca-key.pem -out ca.pem -days 3650 -subj "/CN=simpleconf nodes"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout node1-key.pem -out node1.csr -subj "/CN=node1"
+openssl x509 -req -in node1.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -days 365 -out node1.pem
+```
 
 ## Raft cluster
 

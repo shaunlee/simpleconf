@@ -28,7 +28,7 @@ func call(t *testing.T, app *fiber.App, method, path, body string) (int, string,
 func TestWholeAndVacuum(t *testing.T) {
 	db.Init(t.TempDir())
 	defer db.Close()
-	app := New()
+	app := New(nil)
 
 	if status, _, _ := call(t, app, http.MethodPut, "/db/w", `{"x":1}`); status != http.StatusAccepted {
 		t.Fatalf("PUT status %d", status)
@@ -45,7 +45,7 @@ func TestWholeAndVacuum(t *testing.T) {
 func TestUpdateBadPath(t *testing.T) {
 	db.Init(t.TempDir())
 	defer db.Close()
-	app := New()
+	app := New(nil)
 
 	if status, _, _ := call(t, app, http.MethodPut, "/db/arr", `[1]`); status != http.StatusAccepted {
 		t.Fatalf("PUT /db/arr status %d", status)
@@ -72,7 +72,7 @@ func TestWritesWithoutLeader(t *testing.T) {
 	cluster.SetDefault(m)
 	defer cluster.SetDefault(&cluster.Manager{})
 
-	app := New()
+	app := New(nil)
 	for _, r := range []struct{ method, path, body string }{
 		{http.MethodPut, "/db/k", `1`},
 		{http.MethodDelete, "/db/k", ""},

@@ -231,6 +231,12 @@ func isPlainPath(p string) bool {
 	return true
 }
 
+// IsPlainPath reports whether p is a key path rather than a query.
+func IsPlainPath(p string) bool { return isPlainPath(p) }
+
+// SplitPath returns the unescaped segments of a key path.
+func SplitPath(p string) []string { return splitTreePath(p) }
+
 // splitTreePath splits on unescaped dots, with `\` escaping the next
 // character, matching sjson.
 func splitTreePath(p string) []string {

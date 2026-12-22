@@ -5,6 +5,7 @@ package wire
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,16 @@ import (
 	"sync"
 	"time"
 )
+
+// Dial connects to another node, over TLS unless tlsConf is nil. timeout
+// covers the TLS handshake too.
+func Dial(addr string, timeout time.Duration, tlsConf *tls.Config) (net.Conn, error) {
+	d := &net.Dialer{Timeout: timeout}
+	if tlsConf == nil {
+		return d.Dial("tcp", addr)
+	}
+	return tls.DialWithDialer(d, "tcp", addr, tlsConf)
+}
 
 // WriteFrame writes b as a uvarint length followed by the bytes.
 func WriteFrame(w *bufio.Writer, b []byte) error {

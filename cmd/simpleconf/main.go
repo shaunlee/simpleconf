@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/shaunlee/simpleconf/internal/cluster"
@@ -16,11 +17,17 @@ import (
 	"github.com/shaunlee/simpleconf/internal/tcpapi"
 )
 
+// shutdownTimeout bounds the wait for HTTP requests in progress. Without it a
+// client that stopped reading a watch could keep the process from exiting.
+const shutdownTimeout = 5 * time.Second
+
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
+
+	warnInsecure(cfg)
 
 	if cfg.Raft.Enabled {
 		db.DisableAOF()
@@ -49,6 +56,7 @@ func main() {
 	defer raftManager.Shutdown()
 
 	if !cfg.Raft.Enabled {
+		peers.SetTLS(cfg.NodeTLSServer, cfg.NodeTLSClient)
 		peers.Restore(cfg.PeerAddrs)
 		if len(cfg.PeerAddrs) > 0 {
 			cluster.SetLocalWriteHook(peers.SyncWrite)
@@ -60,19 +68,20 @@ func main() {
 		}
 	}
 
-	app := httpapi.New()
+	app := httpapi.New(cfg.Auth)
 	go func() {
-		if err := app.Listen(cfg.Listen, fiber.ListenConfig{DisableStartupMessage: true}); err != nil {
+		if err := app.Listen(cfg.Listen, fiber.ListenConfig{DisableStartupMessage: true, TLSConfig: cfg.TLS}); err != nil {
 			log.Panic(err)
 		}
 	}()
 	defer func() {
-		if err := app.Shutdown(); err != nil {
+		if err := app.ShutdownWithTimeout(shutdownTimeout); err != nil {
 			log.Printf("http shutdown: %v", err)
 		}
 	}()
 
 	tcpApp := tcpapi.New()
+	tcpApp.Auth, tcpApp.TLS = cfg.Auth, cfg.TLS
 	if len(cfg.TCPListen) > 0 {
 		log.Println("tcp server listening on", cfg.TCPListen)
 		go func() {
@@ -87,4 +96,17 @@ func main() {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	<-ch
+}
+
+// warnInsecure logs settings that leave a way around the tokens.
+func warnInsecure(cfg *config.Config) {
+	if cfg.Auth == nil {
+		return
+	}
+	if cfg.TLS == nil {
+		log.Println("warning: auth is on without tls; tokens cross the network in the clear")
+	}
+	if (cfg.Raft.Enabled || len(cfg.PeerListen) > 0) && cfg.NodeTLSServer == nil {
+		log.Println("warning: auth is on without node_tls; whoever can reach the node port can read and write without a token")
+	}
 }
