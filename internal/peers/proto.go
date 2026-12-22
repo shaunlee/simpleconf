@@ -185,6 +185,16 @@ func applyBatch(ops []op) batchResult {
 	return res
 }
 
+// applyUnlessStopping applies ops, or reports false after Shutdown.
+func applyUnlessStopping(ops []op) (batchResult, bool) {
+	applying.RLock()
+	defer applying.RUnlock()
+	if stopping {
+		return batchResult{}, false
+	}
+	return applyBatch(ops), true
+}
+
 // applyOp applies one op to the local document. Tests replace it.
 var applyOp = func(o op) error {
 	switch o.kind {
@@ -256,7 +266,10 @@ func serveBatch(r *bufio.Reader, w *bufio.Writer) error {
 			return err
 		}
 	}
-	res := applyBatch(ops)
+	res, ok := applyUnlessStopping(ops)
+	if !ok {
+		return net.ErrClosed // unanswered, so the sender sends it again
+	}
 	if err := writeUvarint(w, res.done); err != nil {
 		return err
 	}

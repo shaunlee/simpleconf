@@ -65,6 +65,7 @@ func main() {
 		if len(cfg.PeerListen) > 0 {
 			log.Println("peer server listening on", cfg.PeerListen)
 			go peers.Listen(cfg.PeerListen, cfg.PeerAddrs)
+			defer peers.Shutdown()
 		}
 	}
 

@@ -42,6 +42,22 @@ func Listen(addr string, peerAddrs []string) {
 	}
 }
 
+// applying is held for reading while a batch is applied, and stopping is set
+// under it by Shutdown.
+var (
+	applying sync.RWMutex
+	stopping bool
+)
+
+// Shutdown waits for the batches being applied and takes no more. It must be
+// called before the db is closed: a write applied after that would be lost,
+// while its sender, told it was stored, dropped it from its queue.
+func Shutdown() {
+	applying.Lock()
+	stopping = true
+	applying.Unlock()
+}
+
 // serve answers connections on ln until it is closed.
 func serve(ln net.Listener) error {
 	for {

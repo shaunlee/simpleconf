@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -33,10 +34,11 @@ type Server struct {
 	exit     atomic.Bool
 	mu       sync.Mutex
 	listener *net.TCPListener
+	conns    map[net.Conn]struct{}
 }
 
 func New() *Server {
-	return &Server{done: make(chan struct{})}
+	return &Server{done: make(chan struct{}), conns: map[net.Conn]struct{}{}}
 }
 
 func (p *Server) Listen(addr string) error {
@@ -73,25 +75,67 @@ func (p *Server) Listen(addr string) error {
 		// Keepalive only speeds up noticing a dead peer; serve without it.
 		_ = conn.SetKeepAlive(true)
 		_ = conn.SetKeepAlivePeriod(10 * time.Second)
-		p.wg.Add(1)
+		if !p.track(conn) {
+			_ = conn.Close()
+			break
+		}
 		if p.TLS != nil {
-			go p.handle(tls.Server(conn, p.TLS))
+			go p.serve(conn, tls.Server(conn, p.TLS))
 		} else {
-			go p.handle(conn)
+			go p.serve(conn, conn)
 		}
 	}
 	p.wg.Wait()
 	return nil
 }
 
+// track counts conn as open, unless the server is shutting down.
+func (p *Server) track(conn net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.exit.Load() {
+		return false
+	}
+	p.wg.Add(1)
+	p.conns[conn] = struct{}{}
+	return true
+}
+
+// serve handles a tracked connection. conn is raw, or TLS over it.
+func (p *Server) serve(raw, conn net.Conn) {
+	defer func() {
+		p.mu.Lock()
+		delete(p.conns, raw)
+		p.mu.Unlock()
+	}()
+	p.handle(conn)
+}
+
+// shutdownTimeout bounds the wait for commands in progress.
+const shutdownTimeout = 5 * time.Second
+
+// Shutdown finishes the commands being executed and takes no more, so that
+// no write is acknowledged once the caller goes on to close the db.
 func (p *Server) Shutdown() {
+	p.mu.Lock()
 	p.exit.Store(true)
 	p.stop.Do(func() { close(p.done) })
-	p.mu.Lock()
 	if p.listener != nil {
 		p.listener.Close()
 	}
+	// Ends the reads that wait for a command. Its handler then sees exit.
+	for c := range p.conns {
+		_ = c.SetReadDeadline(time.Now())
+	}
 	p.mu.Unlock()
+
+	idle := make(chan struct{})
+	go func() { p.wg.Wait(); close(idle) }()
+	select {
+	case <-idle:
+	case <-time.After(shutdownTimeout):
+		log.Println("tcp shutdown: gave up waiting for clients that do not read their replies")
+	}
 }
 
 func (p *Server) handle(conn net.Conn) {

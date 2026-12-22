@@ -363,3 +363,60 @@ func TestServeTCPRecoversPanic(t *testing.T) {
 		t.Fatalf("applied %d times, want the panic and one retry", calls.Load())
 	}
 }
+
+// A batch that arrives once the node is shutting down must not be
+// acknowledged: the db is about to close, and the sender would drop the
+// writes from its queue. It keeps them and sends them again.
+func TestShutdownRefusesBatches(t *testing.T) {
+	resetSyncState(t)
+	useDB(t)
+	fastRetry(t)
+	inBatch, finish := make(chan struct{}), make(chan struct{})
+	var applied atomic.Int32
+	swapApplyOp(t, func(o op) error {
+		if applied.Add(1) == 1 {
+			close(inBatch)
+			<-finish
+		}
+		return nil
+	})
+	w := workerFor(startPeer(t))
+	del := func(k string) {
+		t.Helper()
+		if _, err := w.enqueue(syncOp{Method: "DELETE", Path: "/db/" + k}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	del("before")
+	<-inBatch
+
+	// Shutdown waits for the batch being applied.
+	down := make(chan struct{})
+	go func() { Shutdown(); close(down) }()
+	select {
+	case <-down:
+		t.Fatal("Shutdown returned while a batch was being applied")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	<-down
+
+	n := applied.Load()
+	del("after")
+	time.Sleep(100 * time.Millisecond)
+	if got := applied.Load(); got != n {
+		t.Fatalf("%d ops applied after Shutdown", got-n)
+	}
+	if got := pendingPaths(w); len(got) == 0 || got[len(got)-1] != "/db/after" {
+		t.Errorf("queue = %v, want the refused write kept", got)
+	}
+
+	// The node is back, and gets what it refused.
+	applying.Lock()
+	stopping = false
+	applying.Unlock()
+	drained(t, w)
+	if applied.Load() == n {
+		t.Fatal("the refused write never arrived")
+	}
+}
