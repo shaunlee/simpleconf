@@ -109,10 +109,51 @@ ten times the document's own size against roughly two for the single string it
 replaced. `go test ./internal/db/ -run TestFootprint -v` reports both:
 
 ```text
-600B   doc=   576B | tree=  4207B (7.3x doc)  | string+snapshot=  1219B (2.1x doc) | tree/string=3.5x
-6KB    doc=  6400B | tree= 65156B (10.2x doc) | string+snapshot= 13129B (2.1x doc) | tree/string=5.0x
-60KB   doc= 68280B | tree=659775B (9.7x doc)  | string+snapshot=147534B (2.2x doc) | tree/string=4.5x
+600B   doc=   576B | tree=  4367B (7.6x doc)  | string+snapshot=  1219B (2.1x doc) | tree/string=3.6x
+6KB    doc=  6400B | tree= 66852B (10.4x doc) | string+snapshot= 13123B (2.1x doc) | tree/string=5.1x
+60KB   doc= 68280B | tree=677450B (9.9x doc)  | string+snapshot=147539B (2.2x doc) | tree/string=4.6x
 ```
+
+### Reading objects and arrays
+
+The JSON text of an object or array is built on the first read after a change
+to it or to anything below it, and kept for the reads and watches that follow.
+v0.10.0 built it for every read and for every watcher. A deleted key leaves an
+empty slot that is closed later, together with others, where v0.10.0 moved and
+reindexed every key behind it at once. `BenchmarkScale` in a Linux container,
+medians of 10 runs, alternating; each key holds a 63-byte object:
+
+```text
+                                         10 keys               1000 keys
+                                     v0.10.0   now         v0.10.0   now
+read an object                       1.2 µs    12 ns       243 µs    12 ns
+read an array                        1.4 µs    13 ns       137 µs    13 ns
+write below it, read the object      1.4 µs    0.63 µs     176 µs    38 µs
+write, read the whole document       1.6 µs    1.1 µs      131 µs    71 µs
+delete the oldest key, add it again  210 ns    131 ns      8.6 µs    164 ns
+write, 1000 watchers read the object 1.1 ms    21 µs       51 ms     84 µs
+```
+
+Single runs on this VM vary by up to 2x, on both sides. The first read
+after a write still costs as much as the object is large. Reading or writing a
+single plain value takes the same time as before.
+
+Over a socket the reply has to be copied to the client as well, so less of the
+difference is left. 50 connections, client and server in one container, medians
+of 3 runs:
+
+```text
+                                         v0.10.0    now
+HTTP, 1000 keys (75 KB)                  19k/s      360k/s
+HTTP, 10 keys                            579k/s     716k/s
+TCP, 1000 keys (75 KB)                   22k/s      207k/s
+TCP, 10 keys                             614k/s     771k/s
+TCP, 10 keys, 64 commands pipelined      2.3M/s     12.9M/s
+```
+
+The kept text costs memory: its own size for each object or array that clients
+read, until the next change to it. Clients that read every level of a deeply
+nested document make the server keep one copy per level.
 
 Earlier releases held the document as one JSON string. Reads of an early key
 were constant-time, but everything else was proportional to the key's offset:
