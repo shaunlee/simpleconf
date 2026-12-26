@@ -411,7 +411,7 @@ func storedText(val any) string {
 	if leaf, ok := val.(treeLeaf); ok {
 		return string(leaf)
 	}
-	return string(appendTree(nil, val))
+	return buildText(val)
 }
 
 func delonly(k string) {
@@ -435,12 +435,13 @@ func Del(k string) error {
 func Empty() bool {
 	configMu.RLock()
 	defer configMu.RUnlock()
-	return len(configRoot.keys) == 0
+	return configRoot.size() == 0
 }
 
 func Get(k string) string {
 	// A plain key path is answered from the tree without touching the
-	// snapshot, so its cost does not grow with the document.
+	// snapshot, so its cost does not grow with the document. An object or
+	// array is rendered on the first read after a change and kept.
 	if len(k) > 0 && isPlainPath(k) {
 		configMu.RLock()
 		defer configMu.RUnlock()
@@ -451,7 +452,7 @@ func Get(k string) string {
 		if l, isLeaf := n.(treeLeaf); isLeaf {
 			return string(l)
 		}
-		return string(appendTree(nil, n))
+		return treeText(n)
 	}
 	// The whole document, and gjson's query syntax, are served from the
 	// snapshot. Delegating queries to gjson keeps their semantics exact
@@ -477,7 +478,7 @@ func snapshot() string {
 	configMu.Lock()
 	defer configMu.Unlock()
 	if configStale {
-		configSnapshot = string(appendTree(make([]byte, 0, len(configSnapshot)+64), configRoot))
+		configSnapshot = buildText(configRoot)
 		configStale = false
 	}
 	return configSnapshot
@@ -519,15 +520,12 @@ func cloneonly(fk, tk string) string {
 		}
 		return string(leaf)
 	}
-	raw := appendTree(nil, src)
+	raw := buildText(src)
 	configMu.Unlock()
-	if len(raw) == 0 {
+	if err := setrawonly(tk, []byte(raw)); err != nil {
 		return ""
 	}
-	if err := setrawonly(tk, raw); err != nil {
-		return ""
-	}
-	return string(raw)
+	return raw
 }
 
 func Clone(fk, tk string) error {

@@ -17,21 +17,43 @@ package db
 // Get in db.go.
 
 import (
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/tidwall/gjson"
 )
 
-// treeObj is an insertion-ordered object.
+// textCache holds a container's JSON text from the first read of it until the
+// next change to it or to anything below it. Readers fill it while holding
+// configMu for reading, so a text built from an older state can never be
+// stored after a change; writers drop it while holding configMu for writing.
+type textCache struct{ p atomic.Pointer[string] }
+
+func (t *textCache) drop() {
+	// Most writes find nothing cached, and a load is cheaper than a store.
+	if t.p.Load() != nil {
+		t.p.Store(nil)
+	}
+}
+
+// treeObj is an insertion-ordered object. A deleted key leaves an empty slot
+// behind, marked by an empty raws entry: closing the gap at once would mean
+// moving and reindexing every key after it.
 type treeObj struct {
 	keys []string // unescaped, for lookup
-	raws []string // the key's JSON text, including quotes
+	raws []string // the key's JSON text, including quotes; "" in an empty slot
 	vals []any
-	idx  map[string]int
+	idx  map[string]int // live keys only
+	text textCache
 }
 
 func newTreeObj() *treeObj { return &treeObj{idx: map[string]int{}} }
+
+// size is the number of live keys.
+func (o *treeObj) size() int { return len(o.idx) }
 
 func (o *treeObj) get(k string) (any, bool) {
 	i, ok := o.idx[k]
@@ -42,6 +64,7 @@ func (o *treeObj) get(k string) (any, bool) {
 }
 
 func (o *treeObj) set(k, raw string, v any) {
+	o.text.drop()
 	if i, ok := o.idx[k]; ok {
 		o.vals[i] = v
 		return
@@ -58,9 +81,11 @@ func (o *treeObj) set(k, raw string, v any) {
 }
 
 // put stores v at k. An existing key keeps its JSON text; quoting happens
-// only when the key is first inserted.
+// only when the key is first inserted. Every write to something below k ends
+// in a put here, which is what keeps the cached text of all ancestors right.
 func (o *treeObj) put(k string, v any) {
 	if i, ok := o.idx[k]; ok {
+		o.text.drop()
 		o.vals[i] = v
 		return
 	}
@@ -72,13 +97,64 @@ func (o *treeObj) del(k string) {
 	if !ok {
 		return
 	}
-	o.keys = append(o.keys[:i], o.keys[i+1:]...)
-	o.raws = append(o.raws[:i], o.raws[i+1:]...)
-	o.vals = append(o.vals[:i], o.vals[i+1:]...)
+	o.text.drop()
 	delete(o.idx, k)
-	for j := i; j < len(o.keys); j++ {
-		o.idx[o.keys[j]] = j
+	o.keys[i], o.raws[i], o.vals[i] = "", "", nil
+	// Empty slots at the end can go at once.
+	n := len(o.keys)
+	for n > 0 && o.raws[n-1] == "" {
+		n--
 	}
+	o.truncate(n)
+	// Closing the gaps only once they are the majority spreads its cost over
+	// the deletes that made them.
+	if len(o.keys) > 2*len(o.idx) {
+		o.compact()
+	}
+}
+
+func (o *treeObj) truncate(n int) {
+	o.keys, o.raws, o.vals = o.keys[:n], o.raws[:n], o.vals[:n]
+}
+
+func (o *treeObj) compact() {
+	n := 0
+	for i, raw := range o.raws {
+		if raw == "" {
+			continue
+		}
+		if i != n {
+			o.keys[n], o.raws[n], o.vals[n] = o.keys[i], raw, o.vals[i]
+			o.idx[o.keys[n]] = n
+		}
+		n++
+	}
+	clear(o.keys[n:])
+	clear(o.raws[n:])
+	clear(o.vals[n:])
+	o.truncate(n)
+}
+
+// treeArr is an array. A nil element is a null that a write past the end
+// padded it with.
+type treeArr struct {
+	vals []any
+	text textCache
+}
+
+func (a *treeArr) set(i int, v any) {
+	a.text.drop()
+	a.vals[i] = v
+}
+
+func (a *treeArr) push(v any) {
+	a.text.drop()
+	a.vals = append(a.vals, v)
+}
+
+func (a *treeArr) del(i int) {
+	a.text.drop()
+	a.vals = slices.Delete(a.vals, i, i+1)
 }
 
 // treeLeaf is the raw JSON text of a scalar. It is a string so a keyed read
@@ -87,38 +163,80 @@ type treeLeaf string
 
 // ---- serialization ----
 
+// appendTree appends n's JSON text to b, copying the text of any container
+// that has it cached. It does not fill caches itself: only what clients read
+// is kept, not every level of the document.
 func appendTree(b []byte, n any) []byte {
 	switch v := n.(type) {
 	case treeLeaf:
 		return append(b, v...)
 	case *treeObj:
+		if t := v.text.p.Load(); t != nil {
+			return append(b, *t...)
+		}
 		b = append(b, '{')
-		for i := range v.keys {
-			if i > 0 {
+		first := true
+		for i, raw := range v.raws {
+			if raw == "" {
+				continue
+			}
+			if !first {
 				b = append(b, ',')
 			}
-			b = append(b, v.raws[i]...)
+			first = false
+			b = append(b, raw...)
 			b = append(b, ':')
 			b = appendTree(b, v.vals[i])
 		}
 		return append(b, '}')
-	case []any:
+	case *treeArr:
+		if t := v.text.p.Load(); t != nil {
+			return append(b, *t...)
+		}
 		b = append(b, '[')
-		for i, e := range v {
+		for i, e := range v.vals {
 			if i > 0 {
 				b = append(b, ',')
 			}
-			if e == nil {
-				b = append(b, "null"...)
-			} else {
-				b = appendTree(b, e)
-			}
+			b = appendTree(b, e)
 		}
 		return append(b, ']')
 	case nil:
 		return append(b, "null"...)
 	}
 	return b
+}
+
+var textBufs = sync.Pool{New: func() any { return new([]byte) }}
+
+// buildText renders n in a reused buffer, so that the only allocation is the
+// string itself, whatever its size.
+func buildText(n any) string {
+	buf := textBufs.Get().(*[]byte)
+	*buf = appendTree((*buf)[:0], n)
+	s := string(*buf)
+	textBufs.Put(buf)
+	return s
+}
+
+// treeText returns n's JSON text, and keeps a container's for the next read.
+// The caller holds configMu.
+func treeText(n any) string {
+	var cache *textCache
+	switch v := n.(type) {
+	case *treeObj:
+		cache = &v.text
+	case *treeArr:
+		cache = &v.text
+	default:
+		return buildText(n)
+	}
+	if t := cache.p.Load(); t != nil {
+		return *t
+	}
+	s := buildText(n)
+	cache.p.Store(&s)
+	return s
 }
 
 // ---- parsing ----
@@ -133,9 +251,9 @@ func parseTree(r gjson.Result) any {
 		})
 		return o
 	case r.IsArray():
-		var a []any
+		a := &treeArr{}
 		r.ForEach(func(_, v gjson.Result) bool {
-			a = append(a, parseTree(v))
+			a.vals = append(a.vals, parseTree(v))
 			return true
 		})
 		return a
@@ -272,12 +390,12 @@ func treeLookup(n any, segs []string) (any, bool) {
 				return nil, false
 			}
 			n = v
-		case []any:
+		case *treeArr:
 			i, err := strconv.Atoi(s)
-			if err != nil || i < 0 || i >= len(c) {
+			if err != nil || i < 0 || i >= len(c.vals) {
 				return nil, false
 			}
-			n = c[i]
+			n = c.vals[i]
 		default:
 			return nil, false
 		}
@@ -310,29 +428,31 @@ func treeSet(n any, segs []string, val any) (any, error) {
 		}
 		c.put(s, nc)
 		return c, nil
-	case []any:
+	case *treeArr:
 		if s == "-1" {
 			if last {
-				return append(c, val), nil
+				c.push(val)
+				return c, nil
 			}
 			nc, err := treeSet(newTreeObj(), segs[1:], val)
 			if err != nil {
 				return nil, err
 			}
-			return append(c, nc), nil
+			c.push(nc)
+			return c, nil
 		}
 		i, err := strconv.Atoi(s)
 		if err != nil || i < 0 {
 			return nil, &pathError{"cannot set array element for non-numeric key '" + s + "'"}
 		}
-		for len(c) <= i {
-			c = append(c, nil)
+		for len(c.vals) <= i {
+			c.push(nil)
 		}
 		if last {
-			c[i] = val
+			c.set(i, val)
 			return c, nil
 		}
-		child := c[i]
+		child := c.vals[i]
 		if !isTreeContainer(child) {
 			child = newTreeObj()
 		}
@@ -340,7 +460,7 @@ func treeSet(n any, segs []string, val any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		c[i] = nc
+		c.set(i, nc)
 		return c, nil
 	default:
 		return treeSet(newTreeObj(), segs, val)
@@ -349,7 +469,7 @@ func treeSet(n any, segs []string, val any) (any, error) {
 
 func isTreeContainer(n any) bool {
 	switch n.(type) {
-	case *treeObj, []any:
+	case *treeObj, *treeArr:
 		return true
 	}
 	return false
@@ -378,12 +498,12 @@ func treeLookupPath(n any, path string) (any, bool) {
 				return nil, false
 			}
 			n = v
-		case []any:
+		case *treeArr:
 			i, err := strconv.Atoi(seg)
-			if err != nil || i < 0 || i >= len(c) {
+			if err != nil || i < 0 || i >= len(c.vals) {
 				return nil, false
 			}
-			n = c[i]
+			n = c.vals[i]
 		default:
 			return nil, false
 		}
@@ -419,29 +539,31 @@ func treeSetPlain(n any, path string, val any) (any, error) {
 		}
 		c.put(seg, nc)
 		return c, nil
-	case []any:
+	case *treeArr:
 		if seg == "-1" {
 			if last {
-				return append(c, val), nil
+				c.push(val)
+				return c, nil
 			}
 			nc, err := treeSetPlain(newTreeObj(), rest, val)
 			if err != nil {
 				return nil, err
 			}
-			return append(c, nc), nil
+			c.push(nc)
+			return c, nil
 		}
 		i, err := strconv.Atoi(seg)
 		if err != nil || i < 0 {
 			return nil, &pathError{"cannot set array element for non-numeric key '" + seg + "'"}
 		}
-		for len(c) <= i {
-			c = append(c, nil)
+		for len(c.vals) <= i {
+			c.push(nil)
 		}
 		if last {
-			c[i] = val
+			c.set(i, val)
 			return c, nil
 		}
-		child := c[i]
+		child := c.vals[i]
 		if !isTreeContainer(child) {
 			child = newTreeObj()
 		}
@@ -449,7 +571,7 @@ func treeSetPlain(n any, path string, val any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		c[i] = nc
+		c.set(i, nc)
 		return c, nil
 	default:
 		return treeSetPlain(newTreeObj(), path, val)
@@ -475,15 +597,16 @@ func treeDelPlain(n any, path string) any {
 			c.put(seg, treeDelPlain(child, rest))
 		}
 		return c
-	case []any:
+	case *treeArr:
 		i, err := strconv.Atoi(seg)
-		if err != nil || i < 0 || i >= len(c) {
+		if err != nil || i < 0 || i >= len(c.vals) {
 			return c
 		}
 		if last {
-			return append(c[:i], c[i+1:]...)
+			c.del(i)
+			return c
 		}
-		c[i] = treeDelPlain(c[i], rest)
+		c.set(i, treeDelPlain(c.vals[i], rest))
 		return c
 	}
 	return n
@@ -502,16 +625,17 @@ func treeDel(n any, segs []string) any {
 			c.put(s, treeDel(child, segs[1:]))
 		}
 		return c
-	case []any:
+	case *treeArr:
 		i, err := strconv.Atoi(s)
-		if err != nil || i < 0 || i >= len(c) {
+		if err != nil || i < 0 || i >= len(c.vals) {
 			return c
 		}
 		if last {
 			// sjson shifts the remaining elements down
-			return append(c[:i], c[i+1:]...)
+			c.del(i)
+			return c
 		}
-		c[i] = treeDel(c[i], segs[1:])
+		c.set(i, treeDel(c.vals[i], segs[1:]))
 		return c
 	}
 	return n
