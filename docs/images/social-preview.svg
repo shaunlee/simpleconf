@@ -23,7 +23,7 @@
 
     <text x="72" y="460" font-size="48" font-weight="700" letter-spacing="-1.4" fill="#2fb8d6">1.02M</text>
     <text x="72" y="496" font-size="21" fill="#a1a9b8">HTTP GET/s at 200 connections</text>
-    <text x="490" y="460" font-size="48" font-weight="700" letter-spacing="-1.4" fill="#c9cedb">16.5M</text>
+    <text x="490" y="460" font-size="48" font-weight="700" letter-spacing="-1.4" fill="#c9cedb">19.4M</text>
     <text x="490" y="496" font-size="21" fill="#a1a9b8">TCP GET/s, pipelined</text>
     <text x="876" y="460" font-size="48" font-weight="700" letter-spacing="-1.4" fill="#c9cedb">17 ns</text>
     <text x="876" y="496" font-size="21" fill="#a1a9b8">keyed read, in memory</text>

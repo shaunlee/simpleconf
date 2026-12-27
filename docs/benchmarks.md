@@ -20,8 +20,9 @@ official Docker images on the same machine with host networking.
 ![Native protocol throughput: simpleconf TCP, Valkey RESP](images/bench-native.svg)
 
 Against Valkey the win is narrow and one-sided: simpleconf leads decisively
-only on pipelined reads, at 16.5M GET/s against 6.66M. Unpipelined, and on
-pipelined writes, Valkey is ahead.
+only on pipelined reads, at 19.4M GET/s against 6.39M. Unpipelined reads are
+about even, and on writes Valkey is ahead. The native protocol chart was
+measured at v0.10.2, the HTTP chart before it.
 
 The comparison is not like for like, and the HTTP gaps in particular overstate
 the difference in implementation:
@@ -32,9 +33,9 @@ the difference in implementation:
   local `serializable` read is no faster (42.2k/s), so the gateway is the limit.
 - Consul runs as a single server with data on disk, not in `-dev` mode.
 - Valkey is shown with the better of two settings at each depth: `--io-threads
-  4` at depth 1 (545k GET / 480k SET with the default single thread), the
-  default at depth 64 (4.44M GET / 2.45M SET with `--io-threads 4`). It
-  executes commands on one thread, while simpleconf serves reads in parallel.
+  4` at depth 1 (571k GET / 499k SET with the default single thread), the
+  default at depth 64 (in an earlier run `--io-threads 4` was slower there,
+  at 4.44M GET / 2.45M SET). It executes commands on one thread, while simpleconf serves reads in parallel.
 - Valkey is driven by `valkey-benchmark --threads 8`, simpleconf by its own Go
   client, so the client overhead differs.
 
@@ -42,20 +43,25 @@ the difference in implementation:
 
 Because the server only flushes before a read that would block, a client that
 pipelines commands collects many replies per write syscall. Measured with 50
-connections and `db.fsync: everysec`, against a 16-byte document and a 21.8 KB
-one — the figures track each other, which is the point of the representation:
+connections and `db.fsync: everysec`, against a 16-byte document and a 20 KB
+one, at v0.10.2, medians of 6 runs:
 
 ```text
-          16 B document            21.8 KB document
+          16 B document            20 KB document
 depth     GET        SET          GET        SET
-1          808k/s     681k/s       806k/s     682k/s
-8         5.65M/s    2.09M/s      5.67M/s    2.06M/s
-64       16.47M/s    2.76M/s     17.40M/s    3.06M/s
+1          835k/s     727k/s       855k/s     735k/s
+8         5.89M/s    1.86M/s      6.54M/s    2.49M/s
+64       19.41M/s    1.99M/s     31.63M/s    3.21M/s
 ```
+
+The larger document is not slower. That it is faster at depth 64 was so in
+v0.10.1 too (16.0M and 20.5M GET/s in the same session); why has not been
+looked into. The charts use the 16-byte document.
 
 ## HTTP
 
-`wrk -t4`, same configuration and the same two documents:
+`wrk -t4`, same configuration, with a 16-byte document and a 21.8 KB one,
+measured before v0.10.2:
 
 ```text
               16 B document                  21.8 KB document
@@ -85,14 +91,14 @@ BenchmarkClone-12    	  14133114	         33.84 ns/op	      16 B/op	       1 all
 
 The benchmarks above run on one goroutine. A mutex that readers share still
 makes them wait for each other, because each of them changes its reader count.
-That was so up to v0.10.1. Now, after 256 reads with no write between them,
-readers mark themselves in a slot per processor instead, and the next write
-turns that off again. In a Linux
+Since v0.10.2, after 256 reads with no write between them, readers mark
+themselves in a slot per processor instead, and the next write turns that off
+again. In a Linux
 container with 12 cores, medians of 10 runs, alternating; the time per
 operation is the time that passed divided by all operations done:
 
 ```text
-                                         v0.10.1    now
+                                         v0.10.1    v0.10.2
 one goroutine, reads only                12.5 ns    18.5 ns
 12 cores, reads only                     30.2 ns    3.1 ns
 12 cores, one write in 100,000           30.8 ns    8.0 ns
@@ -106,7 +112,7 @@ A read costs 6 ns more when nothing competes with it, a delete or clone 1 to
 for HTTP), client and server in one container, medians of 12 runs:
 
 ```text
-                                         v0.10.1    now
+                                         v0.10.1    v0.10.2
 TCP GET, 64 commands pipelined           15.9M/s    19.8M/s
 same, next to a write every ms or so     20.4M/s    29.7M/s
 same, next to a client that only writes  18.0M/s    24.7M/s
@@ -117,8 +123,7 @@ HTTP GET                                 1.08M/s    1.09M/s
 
 Compare the columns, not the rows, which were always run in the same order.
 The last two rows are within the noise. Unpipelined `GET` came out between 0
-and 4% slower in repeated comparisons. The charts and the TCP pipelining and
-HTTP tables at the top of this page were measured before this change.
+and 4% slower in repeated comparisons.
 
 A write has to wait for the readers that are in the document. This is how long
 one client's `SET` takes, sent one after another, while 50 connections pipeline
@@ -126,7 +131,7 @@ one client's `SET` takes, sent one after another, while 50 connections pipeline
 
 ```text
                     12 cores               2 cores
-                    v0.10.1    now         v0.10.1    now
+                    v0.10.1    v0.10.2     v0.10.1    v0.10.2
 median              127 µs     104 µs      228 µs     195 µs
 99th percentile     1.6 ms     1.3 ms      1.6 ms     1.8 ms
 ```
