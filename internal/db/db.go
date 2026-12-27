@@ -94,7 +94,7 @@ var (
 	configRoot     = newTreeObj()
 	configSnapshot = "{}"
 	configStale    bool
-	configMu       sync.RWMutex
+	configMu       = newBiasedLock()
 
 	wg          sync.WaitGroup
 	persists    = make(chan persistable, 1024)
@@ -433,8 +433,8 @@ func Del(k string) error {
 
 // Empty reports whether the document has no keys.
 func Empty() bool {
-	configMu.RLock()
-	defer configMu.RUnlock()
+	slot := configMu.RLock()
+	defer configMu.RUnlock(slot)
 	return configRoot.size() == 0
 }
 
@@ -443,8 +443,8 @@ func Get(k string) string {
 	// snapshot, so its cost does not grow with the document. An object or
 	// array is rendered on the first read after a change and kept.
 	if len(k) > 0 && isPlainPath(k) {
-		configMu.RLock()
-		defer configMu.RUnlock()
+		slot := configMu.RLock()
+		defer configMu.RUnlock(slot)
 		n, ok := treeLookupPath(configRoot, k)
 		if !ok {
 			return ""
@@ -467,13 +467,13 @@ func Get(k string) string {
 // snapshot returns the serialized document, rebuilding it if a write has
 // happened since it was last taken.
 func snapshot() string {
-	configMu.RLock()
+	slot := configMu.RLock()
 	if !configStale {
 		s := configSnapshot
-		configMu.RUnlock()
+		configMu.RUnlock(slot)
 		return s
 	}
-	configMu.RUnlock()
+	configMu.RUnlock(slot)
 
 	configMu.Lock()
 	defer configMu.Unlock()
