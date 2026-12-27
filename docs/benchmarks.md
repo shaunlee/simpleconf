@@ -75,10 +75,60 @@ Pure function calls against the in-memory document — no syscalls, no network.
 
 ```text
 cpu: Apple M6
-BenchmarkGet-12      	228148927	        10.47 ns/op	       0 B/op	       0 allocs/op
-BenchmarkSet-12      	 82901794	        29.89 ns/op	      24 B/op	       2 allocs/op
-BenchmarkDel-12      	270620913	         8.944 ns/op	       0 B/op	       0 allocs/op
-BenchmarkClone-12    	 84426901	        28.84 ns/op	      16 B/op	       1 allocs/op
+BenchmarkGet-12      	  26091979	         17.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSet-12      	  15474906	         32.42 ns/op	      24 B/op	       2 allocs/op
+BenchmarkDel-12      	  41914687	         11.31 ns/op	       0 B/op	       0 allocs/op
+BenchmarkClone-12    	  14133114	         33.84 ns/op	      16 B/op	       1 allocs/op
+```
+
+### Many readers at once
+
+The benchmarks above run on one goroutine. A mutex that readers share still
+makes them wait for each other, because each of them changes its reader count.
+That was so up to v0.10.1. Now, after 256 reads with no write between them,
+readers mark themselves in a slot per processor instead, and the next write
+turns that off again. In a Linux
+container with 12 cores, medians of 10 runs, alternating; the time per
+operation is the time that passed divided by all operations done:
+
+```text
+                                         v0.10.1    now
+one goroutine, reads only                12.5 ns    18.5 ns
+12 cores, reads only                     30.2 ns    3.1 ns
+12 cores, one write in 100,000           30.8 ns    8.0 ns
+12 cores, one write in 10,000            21.3 ns    14.1 ns
+12 cores, one write in 1,000             16.1 ns    18.2 ns
+12 cores, one write in 100               13.4 ns    15.1 ns
+```
+
+A read costs 6 ns more when nothing competes with it, a delete or clone 1 to
+3 ns, and writes that come often enough take the gain away. Over a socket, one key, 50 connections (200
+for HTTP), client and server in one container, medians of 12 runs:
+
+```text
+                                         v0.10.1    now
+TCP GET, 64 commands pipelined           15.9M/s    19.8M/s
+same, next to a write every ms or so     20.4M/s    29.7M/s
+same, next to a client that only writes  18.0M/s    24.7M/s
+TCP GET                                  823k/s     792k/s
+TCP SET, 64 commands pipelined           3.32M/s    3.28M/s
+HTTP GET                                 1.08M/s    1.09M/s
+```
+
+Compare the columns, not the rows, which were always run in the same order.
+The last two rows are within the noise. Unpipelined `GET` came out between 0
+and 4% slower in repeated comparisons. The charts and the TCP pipelining and
+HTTP tables at the top of this page were measured before this change.
+
+A write has to wait for the readers that are in the document. This is how long
+one client's `SET` takes, sent one after another, while 50 connections pipeline
+`GET`s as fast as they can; medians of 12 runs:
+
+```text
+                    12 cores               2 cores
+                    v0.10.1    now         v0.10.1    now
+median              127 µs     104 µs      228 µs     195 µs
+99th percentile     1.6 ms     1.3 ms      1.6 ms     1.8 ms
 ```
 
 ## Scaling with document size
@@ -89,18 +139,18 @@ large the document is, nor on where in it the key sits. Whole-document reads
 are served from a snapshot that is rebuilt only after a write.
 
 ```text
-BenchmarkDocSize/60B/Get_first-12   	209001240	        11.50 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60B/Get_last-12    	204285433	        11.74 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60B/Get_whole-12   	789801250	         3.048 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60B/Set_last-12    	 80331366	        29.97 ns/op	      24 B/op	       2 allocs/op
-BenchmarkDocSize/600B/Get_last-12   	185648116	        12.59 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/600B/Set_last-12   	 77537744	        30.38 ns/op	      24 B/op	       2 allocs/op
-BenchmarkDocSize/6KB/Get_last-12    	206818244	        11.44 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/6KB/Set_last-12    	 81085989	        29.31 ns/op	      24 B/op	       2 allocs/op
-BenchmarkDocSize/60KB/Get_first-12  	198406594	        12.21 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60KB/Get_last-12   	201218524	        11.75 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60KB/Get_whole-12  	784765947	         3.069 ns/op	       0 B/op	       0 allocs/op
-BenchmarkDocSize/60KB/Set_last-12   	 80557075	        29.65 ns/op	      24 B/op	       2 allocs/op
+BenchmarkDocSize/60B/Get_first-12   	  27580658	         17.50 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60B/Get_last-12    	  26788578	         17.47 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60B/Get_whole-12   	  59171895	         8.364 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60B/Set_last-12    	  15180445	         32.39 ns/op	      24 B/op	       2 allocs/op
+BenchmarkDocSize/600B/Get_last-12   	  25712792	         18.48 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/600B/Set_last-12   	  14391562	         34.04 ns/op	      24 B/op	       2 allocs/op
+BenchmarkDocSize/6KB/Get_last-12    	  26781790	         18.50 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/6KB/Set_last-12    	  14746504	         33.36 ns/op	      24 B/op	       2 allocs/op
+BenchmarkDocSize/60KB/Get_first-12  	  27260786	         17.73 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60KB/Get_last-12   	  27755959	         17.66 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60KB/Get_whole-12  	  60433740	         8.304 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDocSize/60KB/Set_last-12   	  14311767	         33.82 ns/op	      24 B/op	       2 allocs/op
 ```
 
 Two costs still grow with the document: rebuilding the snapshot after a write,

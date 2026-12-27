@@ -46,7 +46,7 @@ That publishes the port on this machine only. `make docker` builds the same imag
 
 ## Performance
 
-A keyed read of the in-memory document takes about 10 ns and a write about 30
+A keyed read of the in-memory document takes about 17 ns and a write about 32
 ns, whatever the document's size. Reading a whole object or array takes about
 as long, except for the first read after a change inside it, which builds its
 JSON text again: about 40 µs for an object of 1,000 keys. Over the network, on
