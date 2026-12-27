@@ -46,11 +46,13 @@ That publishes the port on this machine only. `make docker` builds the same imag
 
 ## Performance
 
-A keyed read of the in-memory document takes about 10 ns and a write about
-30 ns, whatever the document's size. Over the network, on one Apple M6 inside
-a Linux VM, a single key serves about 1M GET/s over HTTP with 200 connections,
-and 800k GET/s over TCP with 50 connections, rising to 16.5M GET/s when each
-connection pipelines 64 commands.
+A keyed read of the in-memory document takes about 10 ns and a write about 30
+ns, whatever the document's size. Reading a whole object or array takes about
+as long, except for the first read after a change inside it, which builds its
+JSON text again: about 40 µs for an object of 1,000 keys. Over the network, on
+one Apple M6 inside a Linux VM, a single key serves about 1M GET/s over HTTP
+with 200 connections, and 800k GET/s over TCP with 50 connections, rising to
+16.5M GET/s when each connection pipelines 64 commands.
 
 ![HTTP API throughput: simpleconf, Consul, etcd](docs/images/bench-http.svg)
 

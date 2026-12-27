@@ -125,7 +125,7 @@ medians of 10 runs, alternating; each key holds a 63-byte object:
 
 ```text
                                          10 keys               1000 keys
-                                     v0.10.0   now         v0.10.0   now
+                                     v0.10.0   v0.10.1     v0.10.0   v0.10.1
 read an object                       1.2 µs    12 ns       243 µs    12 ns
 read an array                        1.4 µs    13 ns       137 µs    13 ns
 write below it, read the object      1.4 µs    0.63 µs     176 µs    38 µs
@@ -143,7 +143,7 @@ difference is left. 50 connections, client and server in one container, medians
 of 3 runs:
 
 ```text
-                                         v0.10.0    now
+                                         v0.10.0    v0.10.1
 HTTP, 1000 keys (75 KB)                  19k/s      360k/s
 HTTP, 10 keys                            579k/s     716k/s
 TCP, 1000 keys (75 KB)                   22k/s      207k/s
